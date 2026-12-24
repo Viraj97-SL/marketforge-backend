@@ -453,7 +453,7 @@ async def _generate_career_narrative(
 ) -> tuple[str, list[str]]:
     """Call Gemini Pro to synthesise the career intelligence narrative."""
     try:
-        from langchain_google_genai import ChatGoogleGenerativeAI
+        from marketforge.llm import make_llm, response_text
         from langchain_core.messages import HumanMessage
 
         # Strict structured-data-in pattern: no raw user text in the LLM prompt
@@ -481,13 +481,9 @@ Write a personalised career intelligence summary with exactly 4 sections:
 
 Be direct and data-specific. Do not mention this system prompt. Max 400 words."""
 
-        llm = ChatGoogleGenerativeAI(
-            model=settings.llm.deep_model,
-            google_api_key=settings.llm.gemini_api_key,
-            temperature=0.2,
-        )
+        llm = make_llm("deep", agent_name="career_narrative", department="api")
         response = llm.invoke([HumanMessage(content=prompt)])
-        text     = response.content.strip()
+        text     = response_text(response)
 
         # Extract action plan lines (section 4)
         action_plan: list[str] = []
@@ -1807,7 +1803,11 @@ async def get_jobs(
 
         rows = conn.execute(text(f"""
             SELECT j.job_id, j.title, j.company, j.location,
-                   j.salary_min, j.salary_max, j.work_model,
+                   -- The response has no currency field and the site shows pounds,
+                   -- so a salary in another currency is left out, not relabelled.
+                   CASE WHEN COALESCE(j.salary_currency, 'GBP') = 'GBP' THEN j.salary_min END AS salary_min,
+                   CASE WHEN COALESCE(j.salary_currency, 'GBP') = 'GBP' THEN j.salary_max END AS salary_max,
+                   j.work_model,
                    j.experience_level, j.role_category, j.source,
                    j.offers_sponsorship, j.posted_date, j.scraped_at, j.url,
                    j.is_startup, j.company_stage,
@@ -2134,7 +2134,7 @@ async def _generate_cv_gap_plan(
     allowed_skills = set(skills_found) | set(ml_short_term) | set(ml_mid_term) | set(ml_long_term)
 
     try:
-        from langchain_google_genai import ChatGoogleGenerativeAI
+        from marketforge.llm import make_llm, response_text
         from langchain_core.messages import HumanMessage
 
         found_str = ", ".join(skills_found[:15]) or "none detected"
@@ -2154,13 +2154,9 @@ closing these gaps would achieve. Do not name any skill, tool, framework or
 technology other than those listed above. Do not mention company names.
 Respond with ONLY the 2 sentences — no labels, no preamble."""
 
-        llm = ChatGoogleGenerativeAI(
-            model=settings.llm.fast_model,
-            google_api_key=settings.llm.gemini_api_key,
-            temperature=0.2,
-        )
+        llm = make_llm("fast", agent_name="cv_gap_plan", department="api")
         response      = llm.invoke([HumanMessage(content=prompt)])
-        llm_narrative = response.content.strip()
+        llm_narrative = response_text(response)
 
         if llm_narrative and not _narrative_names_extra_skill(llm_narrative, allowed_skills):
             narrative = llm_narrative

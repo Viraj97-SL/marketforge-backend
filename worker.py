@@ -52,7 +52,7 @@ def job_ingest() -> None:
     """Full pipeline: scrape → NLP → market analysis → cache invalidation."""
     from marketforge.memory.postgres import init_database, PipelineRunStore
     from marketforge.utils.logger import setup_logging
-    from marketforge.utils.cost_tracker import CostTracker
+    from marketforge.utils.cost_tracker import CostTracker, use_cost_tracker
     from marketforge.memory.redis_cache import DashboardCache
     from sqlalchemy import text
 
@@ -132,14 +132,20 @@ def job_ingest() -> None:
         nlp_stats = {"gate1": 0, "gate2": 0, "gate3": 0, "role_inference": 0}
         job_store = JobStore()
 
-        for row in rows:
+        for done, row in enumerate(rows):
+            # Jobs without skills are picked up again next run, so stopping here
+            # delays them and does not lose them.
+            if cost_tracker.is_over_budget:
+                log.warning("worker.ingest.nlp_budget_reached", done=done, left=len(rows) - done)
+                break
             try:
                 job_id, title, description, stored_role = row
                 desc = description or ""
                 text_blob = f"{title}\n{desc}"
 
                 # ── Gate 1-3: taxonomy + spaCy + LLM ─────────────────────────
-                skills = extract_skills_flat(text_blob)
+                with use_cost_tracker(cost_tracker):
+                    skills = extract_skills_flat(text_blob)
 
                 # ── Role classification ───────────────────────────────────────
                 # classify_role uses title patterns; update DB if not yet set
