@@ -174,3 +174,13 @@ def test_network_is_blocked():
         socket.create_connection(("example.com", 443), timeout=1)
     with socket.socket() as sock, pytest.raises(OSError, match="tests may not use the network"):
         sock.connect(("192.0.2.1", 443))
+
+
+async def test_model_calls_are_blocked():
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    model = ChatGoogleGenerativeAI(model="gemini-test", google_api_key="test_key_not_real")
+    with pytest.raises(RuntimeError, match="tests may not call a model"):
+        model.invoke("hello")
+    with pytest.raises(RuntimeError, match="tests may not call a model"):
+        await model.ainvoke("hello")

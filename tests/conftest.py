@@ -76,3 +76,28 @@ def _guarded_connect_ex(self: socket.socket, address: Any) -> Any:
 socket.getaddrinfo = _guarded_getaddrinfo
 socket.socket.connect = _guarded_connect  # type: ignore[method-assign]
 socket.socket.connect_ex = _guarded_connect_ex  # type: ignore[method-assign]
+
+
+# ── Model guard ───────────────────────────────────────────────────────────────
+# The network guard already stops a model call, but the client retries for
+# seconds first. Fail at once instead: callers take the same fallback path.
+
+from langchain_google_genai import ChatGoogleGenerativeAI  # noqa: E402  (after the settings above)
+
+
+class LiveModelBlocked(RuntimeError):
+    """A test tried to call a model."""
+
+
+def _no_model(self: Any, *args: Any, **kwargs: Any) -> Any:
+    raise LiveModelBlocked("tests may not call a model")
+
+
+async def _no_model_async(self: Any, *args: Any, **kwargs: Any) -> Any:
+    raise LiveModelBlocked("tests may not call a model")
+
+
+ChatGoogleGenerativeAI._generate = _no_model  # type: ignore[method-assign]
+ChatGoogleGenerativeAI._stream = _no_model  # type: ignore[method-assign]
+ChatGoogleGenerativeAI._agenerate = _no_model_async  # type: ignore[method-assign]
+ChatGoogleGenerativeAI._astream = _no_model_async  # type: ignore[method-assign]
