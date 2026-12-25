@@ -1196,21 +1196,13 @@ async def get_trending_skills(
 
 # ── Market detail endpoints ───────────────────────────────────────────────────
 
-def _extract_city(location: str) -> str:
-    """Normalise 'London, UK' → 'London', 'Greater Manchester' → 'Manchester'."""
-    if not location:
-        return ""
-    city = location.split(",")[0].strip()
-    _ALIASES = {
-        "Greater London": "London", "City of London": "London",
-        "East London": "London", "North London": "London",
-        "South London": "London", "West London": "London",
-        "Central London": "London", "London Area": "London",
-        "Greater Manchester": "Manchester", "Edinburgh City": "Edinburgh",
-        "City of Edinburgh": "Edinburgh", "City of Bristol": "Bristol",
-        "City of Birmingham": "Birmingham",
-    }
-    return _ALIASES.get(city, city)
+def _places_abroad(conn: Any, jobs_table: str) -> list[str]:
+    """Stored locations outside the UK. Older rows from UK boards include some."""
+    from marketforge.connectors.places import is_outside_uk
+    from sqlalchemy import text
+
+    rows = conn.execute(text(f"SELECT DISTINCT location FROM {jobs_table} WHERE location IS NOT NULL"))
+    return [location for (location,) in rows if is_outside_uk(location)]
 
 
 @app.get("/api/v1/market/hiring-velocity", summary="Hiring velocity by role")
@@ -1286,6 +1278,7 @@ async def get_cities() -> dict:
     if cached:
         return cached
 
+    from marketforge.connectors.places import city_of
     from marketforge.memory.postgres import get_sync_engine
     from sqlalchemy import text
     from datetime import date, timedelta
@@ -1304,20 +1297,23 @@ async def get_cities() -> dict:
             WHERE location IS NOT NULL
               AND scraped_at >= :ws
             GROUP BY location
-            ORDER BY cnt DESC
-            LIMIT 200
         """), {"ws": str(week_start)}).fetchall()
 
     city_counts: dict[str, int] = {}
     for location, cnt in rows:
-        city = _extract_city(location)
+        city = city_of(location)
         if city:
             city_counts[city] = city_counts.get(city, 0) + cnt
 
     sorted_cities = sorted(city_counts.items(), key=lambda x: -x[1])[:10]
     cities = [{"city": c, "job_count": n} for c, n in sorted_cities]
 
-    result = {"cities": cities, "week_start": str(week_start)}
+    # Jobs whose advert names a UK city, so a share can be worked out from the list.
+    result = {
+        "cities": cities,
+        "jobs_with_city": sum(city_counts.values()),
+        "week_start": str(week_start),
+    }
     cache.set(cache_key, result)
     return result
 
@@ -1805,6 +1801,13 @@ async def get_jobs(
         params["src"] = source
     if visa_only:
         conditions.append("j.offers_sponsorship = TRUE")
+
+    with engine.connect() as conn:
+        abroad = _places_abroad(conn, jobs_t)
+    if abroad:
+        names = [f"abroad_{i}" for i in range(len(abroad))]
+        conditions.append(f"(j.location IS NULL OR j.location NOT IN (:{', :'.join(names)}))")
+        params.update(zip(names, abroad, strict=True))
 
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
     offset = (page - 1) * page_size
