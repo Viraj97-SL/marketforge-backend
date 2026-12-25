@@ -37,7 +37,7 @@ def _fake_llm(content: str):
         def __init__(self, *a, **kw):
             pass
 
-        def invoke(self, messages):
+        async def ainvoke(self, messages):
             return _FakeResponse(content)
 
     return _FakeLLM

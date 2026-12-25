@@ -17,6 +17,7 @@ import structlog
 from fastapi import Request, Response, HTTPException
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 logger = structlog.get_logger(__name__)
 
@@ -56,6 +57,58 @@ def resolve_allowed_origins(raw: str, is_production: bool) -> list[str]:
 def missing_production_secrets(env: Mapping[str, str]) -> list[str]:
     """Return the required production env vars that are unset or blank, in declared order."""
     return [name for name in REQUIRED_PRODUCTION_ENV if not env.get(name, "").strip()]
+
+
+# ── Request body limit ───────────────────────────────────────────────────────
+
+MAX_BODY_BYTES = 64 * 1024
+# The file scan allows 5 MB; the rest is room for the multipart wrapping.
+MAX_BODY_BYTES_BY_PATH: Mapping[str, int] = {"/api/v1/career/cv-analyse": 6 * 1024 * 1024}
+
+
+class BodySizeLimitMiddleware:
+    """
+    Refuse request bodies over a limit before they are held in memory.
+
+    Register it before CORSMiddleware, so refusals carry CORS headers and the
+    browser can read them.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        limit = MAX_BODY_BYTES_BY_PATH.get(scope["path"], MAX_BODY_BYTES)
+        declared = dict(scope["headers"]).get(b"content-length", b"0")
+        if not declared.isdigit():
+            await self._refuse(400, "Invalid Content-Length")(scope, receive, send)
+            return
+        if int(declared) > limit:
+            await self._refuse(413, "Request body too large")(scope, receive, send)
+            return
+        await self.app(scope, self._counted(receive, limit), send)
+
+    @staticmethod
+    def _refuse(status_code: int, detail: str) -> JSONResponse:
+        return JSONResponse(status_code=status_code, content={"detail": detail})
+
+    @staticmethod
+    def _counted(receive: Receive, limit: int) -> Receive:
+        """Wrap receive so a body sent without a length is cut off at the limit."""
+        received = 0
+
+        async def counted_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > limit:
+                raise HTTPException(status_code=413, detail="Request body too large")
+            return message
+
+        return counted_receive
 
 
 # ── Rate limiting state (backed by Redis when available) ─────────────────────

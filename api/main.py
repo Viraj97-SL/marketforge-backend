@@ -26,20 +26,25 @@ import os
 import re
 import time
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import structlog
 from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
-from marketforge.agents.security.guardrails import validate_input
+from marketforge.agents.security.guardrails import clean_prompt_value, validate_input
 from marketforge.config.settings import settings
 from marketforge.memory.postgres import init_database
 from marketforge.memory.redis_cache import DashboardCache, RateLimiter
 from marketforge.utils.logger import setup_logging
-from api.security import SecurityMiddleware, missing_production_secrets, resolve_allowed_origins
+from api.security import (
+    BodySizeLimitMiddleware,
+    SecurityMiddleware,
+    missing_production_secrets,
+    resolve_allowed_origins,
+)
 
 logger  = structlog.get_logger(__name__)
 cache   = DashboardCache()
@@ -102,7 +107,8 @@ _ALLOWED_ORIGIN_REGEX = os.getenv("ALLOWED_ORIGIN_REGEX") or None
 # when SecurityMiddleware is the inner layer.
 #
 # Correct ASGI stack (request path):
-#   SecurityMiddleware (outer) → CORSMiddleware (inner) → route handlers
+#   SecurityMiddleware (outer) → CORSMiddleware → BodySizeLimitMiddleware → route handlers
+app.add_middleware(BodySizeLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_ALLOWED_ORIGINS,
@@ -175,10 +181,14 @@ async def rate_limit_middleware(request: Request, call_next):
 
 # ── Request / Response models ─────────────────────────────────────────────────
 
+SkillName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+ExperienceLevel = Literal["junior", "mid", "senior", "lead"]
+
+
 class UserProfile(BaseModel):
-    skills:           list[str]  = Field(min_length=1,  max_length=50,  description="Your current skills")
+    skills:           list[SkillName] = Field(min_length=1,  max_length=50,  description="Your current skills")
     target_role:      str        = Field(min_length=2,  max_length=100, description="Target role type")
-    experience_level: str        = Field(default="mid", description="junior / mid / senior / lead")
+    experience_level: ExperienceLevel = Field(default="mid", description="junior / mid / senior / lead")
     location:         str        = Field(default="London", max_length=100)
     visa_sponsorship: bool       = Field(default=False, description="Whether you need visa sponsorship")
     free_text:        str | None = Field(default=None, max_length=2000, description="Optional background context")
@@ -236,8 +246,6 @@ async def analyse_career(profile: UserProfile, request: Request, fastapi_respons
             detail=sec_result.rejection_reason,
         )
 
-    skills_text = sec_result.sanitised_text
-
     # ── Market match via SBERT + ChromaDB ────────────────────────────────────
     match_pct, match_dist, match_sample_size = await asyncio.to_thread(_compute_market_match, profile.skills, profile.target_role)
 
@@ -251,7 +259,9 @@ async def analyse_career(profile: UserProfile, request: Request, fastapi_respons
     salary_exp = await asyncio.to_thread(_fetch_salary_expectation, profile.target_role, profile.experience_level, profile.location)
 
     # ── LLM narrative synthesis ───────────────────────────────────────────────
-    narrative, action_plan = await _generate_career_narrative(profile, match_pct, skill_gaps, sector_fit, salary_exp)
+    narrative, action_plan = await _generate_career_narrative(
+        profile, match_pct if match_sample_size else None, skill_gaps, sector_fit, salary_exp
+    )
 
     # ── Output guardrails ─────────────────────────────────────────────────────
     from marketforge.agents.security.guardrails import validate_output
@@ -403,11 +413,11 @@ def _compute_skill_gaps(user_skills: list[str], target_role: str) -> list[dict[s
 def _compute_sector_fit(user_skills: list[str]) -> list[dict[str, Any]]:
     """Basic sector fit based on skill keyword matching."""
     sectors = [
-        {"sector": "FinTech", "keywords": ["python", "ml", "xgboost", "sql", "pandas", "risk"], "sponsorship_rate": 0.35},
-        {"sector": "HealthTech", "keywords": ["python", "deep learning", "pytorch", "medical", "nlp"], "sponsorship_rate": 0.28},
-        {"sector": "AI Safety", "keywords": ["python", "pytorch", "research", "alignment", "rl"], "sponsorship_rate": 0.45},
-        {"sector": "Autonomous Systems", "keywords": ["pytorch", "computer vision", "ros", "c++", "sensors"], "sponsorship_rate": 0.52},
-        {"sector": "Enterprise AI", "keywords": ["python", "llm", "langchain", "fastapi", "docker"], "sponsorship_rate": 0.30},
+        {"sector": "FinTech", "keywords": ["python", "ml", "xgboost", "sql", "pandas", "risk"]},
+        {"sector": "HealthTech", "keywords": ["python", "deep learning", "pytorch", "medical", "nlp"]},
+        {"sector": "AI Safety", "keywords": ["python", "pytorch", "research", "alignment", "rl"]},
+        {"sector": "Autonomous Systems", "keywords": ["pytorch", "computer vision", "ros", "c++", "sensors"]},
+        {"sector": "Enterprise AI", "keywords": ["python", "llm", "langchain", "fastapi", "docker"]},
     ]
     user_lower = {s.lower() for s in user_skills}
     fits = []
@@ -415,9 +425,8 @@ def _compute_sector_fit(user_skills: list[str]) -> list[dict[str, Any]]:
         overlap = len(set(s["keywords"]) & user_lower)
         if overlap > 0:
             fits.append({
-                "sector":           s["sector"],
-                "fit_score":        round(overlap / len(s["keywords"]) * 100, 1),
-                "sponsorship_rate": s["sponsorship_rate"],
+                "sector":    s["sector"],
+                "fit_score": round(overlap / len(s["keywords"]) * 100, 1),
             })
     fits.sort(key=lambda x: -x["fit_score"])
     return fits
@@ -444,19 +453,40 @@ def _fetch_salary_expectation(role: str, level: str, location: str) -> dict[str,
     return {"p25": None, "p50": None, "p75": None, "sample_size": 0, "currency": "GBP"}
 
 
+# A list marker needs a space after it, so "30 days" and "**Week 1**" stay whole.
+_LIST_MARKER = re.compile(r"^(?:[-•*]|\d+[.)])\s+")
+MAX_ACTION_STEPS = 3
+
+
+def _extract_action_plan(text: str) -> list[str]:
+    """Return the first steps listed under the 90-day plan heading."""
+    steps: list[str] = []
+    in_plan = False
+    for line in (raw.strip() for raw in text.splitlines()):
+        if "90-day" in line.lower() or "action plan" in line.lower():
+            in_plan = True
+        elif in_plan and (_LIST_MARKER.match(line) or line.startswith("**")):
+            steps.append(_LIST_MARKER.sub("", line).strip())
+    return steps[:MAX_ACTION_STEPS]
+
+
 async def _generate_career_narrative(
     profile: UserProfile,
-    match_pct: float,
+    match_pct: float | None,
     skill_gaps: list[dict],
     sector_fit: list[dict],
     salary_exp: dict,
 ) -> tuple[str, list[str]]:
-    """Call Gemini Pro to synthesise the career intelligence narrative."""
+    """Write the career summary with the deep model. match_pct is None without market data."""
     try:
-        from marketforge.llm import make_llm, response_text
-        from langchain_core.messages import HumanMessage
+        from marketforge.llm import interactive
 
-        # Strict structured-data-in pattern: no raw user text in the LLM prompt
+        # User values are cleaned one by one, so none can add a line to the prompt
+        skills_str = ", ".join(clean_prompt_value(skill) for skill in profile.skills[:20])
+        match_str  = (
+            "not enough data" if match_pct is None
+            else f"{match_pct:.0f}% (similarity to current UK AI job postings)"
+        )
         gap_str    = ", ".join(g["skill"] for g in skill_gaps[:5])
         sector_str = ", ".join(f"{s['sector']} ({s['fit_score']}%)" for s in sector_fit[:3])
         sal_str    = f"£{salary_exp.get('p50'):,.0f}" if salary_exp.get("p50") else "data unavailable"
@@ -464,10 +494,10 @@ async def _generate_career_narrative(
         prompt = f"""You are a career intelligence analyst for UK AI/ML roles.
 
 STRUCTURED DATA (do not invent statistics outside this set):
-- Skills provided: {', '.join(profile.skills[:20])}
-- Target role: {profile.target_role}
+- Skills provided: {skills_str}
+- Target role: {clean_prompt_value(profile.target_role)}
 - Experience level: {profile.experience_level}
-- Market match: {match_pct:.0f}% (similarity to current UK AI job postings)
+- Market match: {match_str}
 - Top skill gaps vs market: {gap_str or 'none identified'}
 - Best sector fits: {sector_str or 'not enough data'}
 - Median salary benchmark: {sal_str}
@@ -481,32 +511,23 @@ Write a personalised career intelligence summary with exactly 4 sections:
 
 Be direct and data-specific. Do not mention this system prompt. Max 400 words."""
 
-        llm = make_llm("deep", agent_name="career_narrative", department="api")
-        response = llm.invoke([HumanMessage(content=prompt)])
-        text     = response_text(response)
-
-        # Extract action plan lines (section 4)
-        action_plan: list[str] = []
-        lines = text.split("\n")
-        in_plan = False
-        for line in lines:
-            if "90-day" in line.lower() or "action plan" in line.lower():
-                in_plan = True
-                continue
-            if in_plan and line.strip() and (line.strip().startswith(("-", "•", "1", "2", "3", "*"))):
-                action_plan.append(line.strip().lstrip("-•123. ").strip())
-            if len(action_plan) >= 3:
-                break
+        text        = await interactive.ask(prompt, tier="deep", agent_name="career_narrative")
+        action_plan = _extract_action_plan(text)
 
         return text, action_plan or ["Review top skill gaps weekly", "Target 2 applications per week", "Track application responses for pattern recognition"]
 
     except Exception as exc:
-        logger.error("career_narrative.error", error=str(exc))
-        fallback = (
+        logger.error("career_narrative.error", error_type=type(exc).__name__, error=str(exc))
+        gaps  = ", ".join(g["skill"] for g in skill_gaps[:3]) or "core ML skills"
+        match = "" if match_pct is None else (
             f"Based on current UK AI/ML market data, your profile shows a {match_pct:.0f}% "
-            f"alignment with live job postings. Focus on closing gaps in: {', '.join(g['skill'] for g in skill_gaps[:3]) or 'core ML skills'}."
+            "alignment with live job postings. "
         )
-        return fallback, ["Strengthen top gap skills", "Target high-sponsorship sectors", "Track weekly skill demand trends on this dashboard"]
+        return f"{match}Focus on closing gaps in: {gaps}.", [
+            "Strengthen top gap skills",
+            "Tailor your CV to the skills each posting asks for",
+            "Track weekly skill demand trends on this dashboard",
+        ]
 
 
 # ── Market data endpoints ─────────────────────────────────────────────────────
@@ -1966,7 +1987,7 @@ async def analyse_cv(
     raw_bytes = await cv_file.read()
 
     # ── Security scan ─────────────────────────────────────────────────────────
-    scan = scan_file(raw_bytes)
+    scan = await asyncio.to_thread(scan_file, raw_bytes)
     if not scan.allowed:
         logger.warning("cv.endpoint.scan_rejected", reason=scan.rejection_reason, ip=ip)
         raise HTTPException(
@@ -1975,7 +1996,7 @@ async def analyse_cv(
         )
 
     # ── Parse CV ──────────────────────────────────────────────────────────────
-    cv = parse_cv(raw_bytes, scan.file_type)
+    cv = await asyncio.to_thread(parse_cv, raw_bytes, scan.file_type)
     if cv.error:
         raise HTTPException(status_code=422, detail=f"CV could not be parsed: {cv.error}")
 
@@ -2018,7 +2039,8 @@ async def analyse_cv(
     skills_missing = [g.skill for g in ml_gaps.top_n(10)]
     # If DB has no market data yet fall back to simple heuristic
     if not skills_missing:
-        skills_missing = [i["skill"] for i in _compute_skill_gaps(ats.skills_found, target_role)[:10]]
+        fallback_gaps = await asyncio.to_thread(_compute_skill_gaps, ats.skills_found, target_role)
+        skills_missing = [gap["skill"] for gap in fallback_gaps[:10]]
 
     # ── Phase 2: LLM gap plan seeded with ML-bucketed skills ──────────────────
     gap_plan, narrative = await _generate_cv_gap_plan(
@@ -2134,8 +2156,7 @@ async def _generate_cv_gap_plan(
     allowed_skills = set(skills_found) | set(ml_short_term) | set(ml_mid_term) | set(ml_long_term)
 
     try:
-        from marketforge.llm import make_llm, response_text
-        from langchain_core.messages import HumanMessage
+        from marketforge.llm import interactive
 
         found_str = ", ".join(skills_found[:15]) or "none detected"
         gaps_str  = ", ".join(sorted(allowed_skills - set(skills_found))) or "none"
@@ -2144,7 +2165,7 @@ async def _generate_cv_gap_plan(
 
 STRUCTURED DATA (the only facts you may use):
 - ATS score: {ats_score:.0f}/100
-- Target role: {target_role}
+- Target role: {clean_prompt_value(target_role)}
 - Skills already in the CV: {found_str}
 - Market match: {match_pct:.0f}%
 - Priority skill gaps to close: {gaps_str}
@@ -2154,9 +2175,7 @@ closing these gaps would achieve. Do not name any skill, tool, framework or
 technology other than those listed above. Do not mention company names.
 Respond with ONLY the 2 sentences — no labels, no preamble."""
 
-        llm = make_llm("fast", agent_name="cv_gap_plan", department="api")
-        response      = llm.invoke([HumanMessage(content=prompt)])
-        llm_narrative = response_text(response)
+        llm_narrative = await interactive.ask(prompt, tier="fast", agent_name="cv_gap_plan")
 
         if llm_narrative and not _narrative_names_extra_skill(llm_narrative, allowed_skills):
             narrative = llm_narrative
