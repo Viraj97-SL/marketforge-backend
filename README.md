@@ -57,7 +57,6 @@ marketforge-backend/
 │   ├── main.py          # FastAPI app — 10 endpoints, CORS, rate limiting, security middleware
 │   └── security.py      # SecurityMiddleware: per-IP rate limiting, slow-request detection
 ├── worker.py            # APScheduler pipeline worker (long-lived Railway process)
-├── src/marketforge/     # Synced copies of core files (kept in lock-step with marketforge-ai)
 ├── scripts/
 │   ├── bootstrap.py     # DB schema init + 109-skill taxonomy seed
 │   └── run_pipeline.py  # Manual one-shot pipeline trigger
@@ -70,6 +69,8 @@ marketforge-backend/
 ├── requirements-ci.txt    # Test tools, CI only
 └── pyproject.toml       # Slim manifest — core installed from git
 ```
+
+There is no `marketforge` source here: the API and the worker load it from the installed core package. Two files are still copied by hand from core, `api/main.py` and `api/security.py`, and CI fails if they differ from the pinned commit. `worker.py` differs from core's on purpose: do not copy it.
 
 ---
 
@@ -257,8 +258,8 @@ python -m venv .venv
 .venv\Scripts\activate        # Windows
 # source .venv/bin/activate   # macOS / Linux
 
+pip install -r requirements.txt   # includes the core package and the spaCy model
 pip install -e ".[dev]"
-python -m spacy download en_core_web_sm
 ```
 
 Create `.env`:

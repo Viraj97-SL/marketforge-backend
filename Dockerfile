@@ -7,9 +7,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Ensure local src/ takes precedence over pip-installed marketforge-ai package
-ENV PYTHONPATH=/app/src
-
 # uv lives in its own environment, so nothing it needs ends up next to the app.
 # Compile to bytecode at build time, as pip does: it keeps start-up fast.
 ENV UV_COMPILE_BYTECODE=1 UV_NO_CACHE=1 UV_TORCH_BACKEND=cpu
