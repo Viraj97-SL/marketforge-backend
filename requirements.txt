@@ -1,6 +1,10 @@
 # MarketForge AI — Backend Production Dependencies
 # Stripped of Airflow / MLflow / ChromaDB / heavy training deps.
 # APScheduler replaces Airflow. Railway provides PostgreSQL + Redis.
+#
+# This file says what we need. The image installs the exact versions in
+# requirements-lock.txt. After any change here, in pyproject.toml, or in the
+# dependencies of the core package, run: python scripts/ci/lock.py
 
 # ── Core package (agents, graphs, ML, NLP) ───────────────────────────────────
 marketforge-ai @ git+https://github.com/Viraj97-SL/marketforge-ai.git@9e12c132dc477e9309880b4bbd3f600ee4cfe414
@@ -18,6 +22,7 @@ sentence-transformers>=3.0.0
 spacy>=3.7.0
 flashtext>=2.7
 rank-bm25>=0.2.2
+en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
 
 # ── ML (inference only — no training) ───────────────────────────────────────
 scikit-learn>=1.4.0
