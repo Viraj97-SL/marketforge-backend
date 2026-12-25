@@ -1,0 +1,26 @@
+name: Release check
+
+# Railway tells GitHub when a deployment succeeds. Both services report
+# separately, so a release can run this twice, which is harmless.
+on:
+  deployment_status:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live-site:
+    name: Live site works
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.deployment_status.state == 'success' &&
+       github.event.deployment_status.environment == 'MarketForge / production')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the live API and website
+        run: python3 scripts/ci/release_check.py
