@@ -193,7 +193,8 @@ jobs:
       - name: The image runs without root rights and has its model
         run: |
           docker run --rm --network none -e HF_HUB_OFFLINE=1 backend:ci sh -c '
-            test "$(id -u)" -eq 10001 && ! touch /app/worker.py 2>/dev/null
+            test "$(id -u)" -eq 10001 || exit 1
+            if touch /app/worker.py 2>/dev/null; then exit 1; fi
             python -c "
           from sentence_transformers import SentenceTransformer
           from marketforge.config.settings import DATA_DIR, OUTPUT_DIR
