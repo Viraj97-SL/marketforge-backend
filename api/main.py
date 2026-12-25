@@ -30,6 +30,7 @@ from datetime import date
 from typing import Annotated, Any, Literal
 
 # First, so that nothing can start a trace while the other modules load
+from marketforge.memory.skill_rows import found_skills
 from marketforge.web.startup import clean_daily, disable_llm_tracing, limit_query_time
 disable_llm_tracing()
 
@@ -378,7 +379,7 @@ def _compute_skill_gaps(user_skills: list[str], target_role: str) -> list[dict[s
         engine    = get_sync_engine()
         is_sqlite = engine.dialect.name == "sqlite"
         jobs_t    = "jobs"       if is_sqlite else "market.jobs"
-        skills_t  = "job_skills" if is_sqlite else "market.job_skills"
+        skills_t  = found_skills(is_sqlite)
         snap_t    = "weekly_snapshots" if is_sqlite else "market.weekly_snapshots"
         role_cat  = _normalise_role(target_role)
         user_lower = {s.lower() for s in user_skills}
@@ -733,7 +734,7 @@ def _rolling_top_skills(engine, is_sqlite: bool, role_category: str, days: int |
     from datetime import timedelta
 
     jobs_t   = "jobs"       if is_sqlite else "market.jobs"
-    skills_t = "job_skills" if is_sqlite else "market.job_skills"
+    skills_t = found_skills(is_sqlite)
 
     conditions = []
     params: dict = {}
@@ -885,7 +886,7 @@ async def get_skill_matrix() -> dict:
     from sqlalchemy import text, bindparam
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
-    skills_t  = "job_skills" if is_sqlite else "market.job_skills"
+    skills_t  = found_skills(is_sqlite)
 
     top_counts = _rolling_top_skills(engine, is_sqlite, "all", None)
     skills = list(top_counts.keys())[:24]
@@ -1170,6 +1171,8 @@ async def get_salary_histogram(
 async def get_trending_skills(
     days: DaysFilter = 7,
 ) -> dict:
+    from marketforge.memory.ranking import ranked
+
     cache_key = f"trending:{days}"
     cached    = cache.get(cache_key)
     if cached:
@@ -1201,7 +1204,8 @@ async def get_trending_skills(
     result = {
         "rising":   latest.get("rising_skills",   []),
         "declining":latest.get("declining_skills",[]),
-        "top_now":  list((latest.get("top_skills") or {}).keys())[:10],
+        # PostgreSQL returns JSON keys in its own order, so rank them here
+        "top_now":  list(ranked(latest.get("top_skills")))[:10],
         "week":     str(latest.get("week_start", "")),
     }
     cache.set(cache_key, result)
@@ -1621,7 +1625,7 @@ async def get_entry_level_skill_shift() -> dict:
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
     jobs_t    = "jobs"       if is_sqlite else "market.jobs"
-    skills_t  = "job_skills" if is_sqlite else "market.job_skills"
+    skills_t  = found_skills(is_sqlite)
 
     since = str(date.today() - timedelta(days=90))
 
@@ -1676,7 +1680,7 @@ async def get_entry_level_universal_skills() -> dict:
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
     jobs_t    = "jobs"       if is_sqlite else "market.jobs"
-    skills_t  = "job_skills" if is_sqlite else "market.job_skills"
+    skills_t  = found_skills(is_sqlite)
     since = str(date.today() - timedelta(days=90))
 
     with engine.connect() as conn:
@@ -1796,7 +1800,7 @@ async def get_jobs(
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
     jobs_t    = "jobs"       if is_sqlite else "market.jobs"
-    skills_t  = "job_skills" if is_sqlite else "market.job_skills"
+    skills_t  = found_skills(is_sqlite)
 
     # Build WHERE clauses
     conditions = []
@@ -1832,12 +1836,12 @@ async def get_jobs(
     if is_sqlite:
         skills_sub = (
             f"(SELECT GROUP_CONCAT(skill, ', ') FROM "
-            f"(SELECT skill FROM {skills_t} WHERE job_id = j.job_id ORDER BY confidence DESC LIMIT 8))"
+            f"(SELECT skill FROM {skills_t} s WHERE job_id = j.job_id ORDER BY confidence DESC LIMIT 8))"
         )
     else:
         skills_sub = (
             f"(SELECT STRING_AGG(skill, ', ' ORDER BY confidence DESC) FROM "
-            f"(SELECT skill, confidence FROM {skills_t} WHERE job_id = j.job_id "
+            f"(SELECT skill, confidence FROM {skills_t} s WHERE job_id = j.job_id "
             f"ORDER BY confidence DESC LIMIT 8) _s)"
         )
 
