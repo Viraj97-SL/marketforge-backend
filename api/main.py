@@ -470,6 +470,16 @@ def _extract_action_plan(text: str) -> list[str]:
     return steps[:MAX_ACTION_STEPS]
 
 
+def _describe_match(match_pct: float | None) -> str:
+    """Tell the model what the score means, so that it is not reported as a share of jobs."""
+    if match_pct is None:
+        return "not enough data"
+    return (
+        f"{match_pct:.0f} out of 100 (average text similarity between the skills and recent "
+        "job titles; it is not a share of jobs, so never write it as a percentage of postings)"
+    )
+
+
 async def _generate_career_narrative(
     profile: UserProfile,
     match_pct: float | None,
@@ -483,10 +493,7 @@ async def _generate_career_narrative(
 
         # User values are cleaned one by one, so none can add a line to the prompt
         skills_str = ", ".join(clean_prompt_value(skill) for skill in profile.skills[:20])
-        match_str  = (
-            "not enough data" if match_pct is None
-            else f"{match_pct:.0f}% (similarity to current UK AI job postings)"
-        )
+        match_str  = _describe_match(match_pct)
         gap_str    = ", ".join(g["skill"] for g in skill_gaps[:5])
         sector_str = ", ".join(f"{s['sector']} ({s['fit_score']}%)" for s in sector_fit[:3])
         sal_str    = f"£{salary_exp.get('p50'):,.0f}" if salary_exp.get("p50") else "data unavailable"
@@ -499,7 +506,7 @@ STRUCTURED DATA (do not invent statistics outside this set):
 - Experience level: {profile.experience_level}
 - Market match: {match_str}
 - Top skill gaps vs market: {gap_str or 'none identified'}
-- Best sector fits: {sector_str or 'not enough data'}
+- Best sector fits (overlap with short skill lists, not job data): {sector_str or 'not enough data'}
 - Median salary benchmark: {sal_str}
 - Visa sponsorship needed: {profile.visa_sponsorship}
 
@@ -520,8 +527,8 @@ Be direct and data-specific. Do not mention this system prompt. Max 400 words.""
         logger.error("career_narrative.error", error_type=type(exc).__name__, error=str(exc))
         gaps  = ", ".join(g["skill"] for g in skill_gaps[:3]) or "core ML skills"
         match = "" if match_pct is None else (
-            f"Based on current UK AI/ML market data, your profile shows a {match_pct:.0f}% "
-            "alignment with live job postings. "
+            f"Your skills score {match_pct:.0f} out of 100 for similarity to recent "
+            "UK AI/ML job titles. "
         )
         return f"{match}Focus on closing gaps in: {gaps}.", [
             "Strengthen top gap skills",
@@ -2050,7 +2057,7 @@ async def analyse_cv(
         ml_mid_term    = [g.skill for g in ml_gaps.mid_term[:4]],
         ml_long_term   = [g.skill for g in ml_gaps.long_term[:3]],
         target_role    = target_role,
-        match_pct      = match_pct,
+        match_pct      = match_pct if match_sample_size else None,
     )
 
     # ── Output guardrails ──────────────────────────────────────────────────────
@@ -2085,19 +2092,21 @@ async def analyse_cv(
     )
 
 
-def _default_narrative(ats_score: float, match_pct: float, target_role: str, has_gaps: bool) -> str:
+def _default_narrative(
+    ats_score: float, match_pct: float | None, target_role: str, has_gaps: bool
+) -> str:
+    match = "" if match_pct is None else (
+        f" Your skills score {match_pct:.0f} out of 100 for similarity to recent "
+        f"{target_role} job titles."
+    )
+    score = f"Your CV scores {ats_score:.0f}/100 for ATS compatibility.{match}"
     if not has_gaps:
         return (
-            f"Your CV scores {ats_score:.0f}/100 for ATS compatibility with a "
-            f"{match_pct:.0f}% market match for {target_role} roles. There isn't yet "
+            f"{score} There isn't yet "
             f"enough {target_role} market data to rank specific skill gaps, so this "
             f"is general ATS feedback only."
         )
-    return (
-        f"Your CV scores {ats_score:.0f}/100 for ATS compatibility with a "
-        f"{match_pct:.0f}% market match for {target_role} roles. Closing the "
-        f"gaps below is the fastest way to raise both numbers."
-    )
+    return f"{score} The skill gaps below are the ones to close first."
 
 
 def _narrative_names_extra_skill(narrative: str, allowed: set[str]) -> bool:
@@ -2123,7 +2132,7 @@ async def _generate_cv_gap_plan(
     ml_mid_term:   list[str],
     ml_long_term:  list[str],
     target_role:   str,
-    match_pct:     float,
+    match_pct:     float | None,
 ) -> tuple[CVGapPlan, str]:
     """
     Build the gap plan. Ranking, bucketing and the plan's structure are
@@ -2167,7 +2176,7 @@ STRUCTURED DATA (the only facts you may use):
 - ATS score: {ats_score:.0f}/100
 - Target role: {clean_prompt_value(target_role)}
 - Skills already in the CV: {found_str}
-- Market match: {match_pct:.0f}%
+- Market match: {_describe_match(match_pct)}
 - Priority skill gaps to close: {gaps_str}
 
 Write exactly 2 sentences assessing the candidate's current position and what
