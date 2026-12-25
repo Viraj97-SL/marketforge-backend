@@ -30,22 +30,6 @@ from apscheduler.triggers.cron import CronTrigger
 
 log = structlog.get_logger("worker")
 
-_SHORT_DESCRIPTION_CHARS = 150
-
-
-def should_use_role_implied_fallback(description: str) -> bool:
-    """
-    True only when a description is genuinely too short for the 3 NLP gates
-    to have had any real text to work with. Deliberately NOT triggered just
-    because a long description yielded zero gate hits — that used to
-    silently backfill a fixed per-role skill list indistinguishable from
-    real extraction, masking genuine extraction gaps instead of surfacing
-    them. Pulled out as its own function so this decision is unit-testable
-    without the rest of job_ingest()'s DB/scraping scaffolding.
-    """
-    return len((description or "").strip()) < _SHORT_DESCRIPTION_CHARS
-
-
 # ── Job functions ──────────────────────────────────────────────────────────────
 
 def job_ingest(run) -> None:
@@ -72,48 +56,13 @@ def job_ingest(run) -> None:
         # ── NLP extraction ────────────────────────────────────────────────────
         from marketforge.nlp.taxonomy import extract_skills_flat, classify_role
         from marketforge.memory.postgres import get_sync_engine, JobStore
+        from marketforge.memory.skill_rows import found_skills
 
-        # Role → implied skills used when descriptions are too short for keyword match.
-        # These are inserted at confidence=0.6 with method='role_inference' so
-        # downstream analytics can weight them differently from extracted skills.
-        _ROLE_IMPLIED: dict[str, list[tuple[str, str]]] = {
-            "ml_engineer":              [("Python", "language"), ("PyTorch", "dl_framework"),
-                                         ("scikit-learn", "ml_library"), ("SQL", "language"),
-                                         ("Docker", "infra"), ("NumPy", "data_analysis")],
-            "ai_engineer":              [("Python", "language"), ("PyTorch", "dl_framework"),
-                                         ("LangChain", "llm_framework"), ("Docker", "infra"),
-                                         ("REST API", "backend"), ("SQL", "language")],
-            "data_scientist":           [("Python", "language"), ("scikit-learn", "ml_library"),
-                                         ("SQL", "language"), ("Pandas", "data_analysis"),
-                                         ("NumPy", "data_analysis"), ("Matplotlib", "visualisation")],
-            "mlops_engineer":           [("Python", "language"), ("Kubernetes", "infra"),
-                                         ("Docker", "infra"), ("MLflow", "mlops"),
-                                         ("CI/CD", "devops"), ("Terraform", "infra")],
-            "nlp_engineer":             [("Python", "language"), ("PyTorch", "dl_framework"),
-                                         ("Hugging Face", "llm_framework"), ("BERT", "nlp"),
-                                         ("spaCy", "nlp"), ("SQL", "language")],
-            "computer_vision_engineer": [("Python", "language"), ("PyTorch", "dl_framework"),
-                                         ("OpenCV", "computer_vision"), ("NumPy", "data_analysis"),
-                                         ("Docker", "infra")],
-            "research_scientist":       [("Python", "language"), ("PyTorch", "dl_framework"),
-                                         ("JAX", "dl_framework"), ("NumPy", "data_analysis"),
-                                         ("SQL", "language")],
-            "applied_scientist":        [("Python", "language"), ("PyTorch", "dl_framework"),
-                                         ("scikit-learn", "ml_library"), ("SQL", "language"),
-                                         ("Pandas", "data_analysis")],
-            "data_engineer":            [("Python", "language"), ("SQL", "language"),
-                                         ("Apache Spark", "data_engineering"), ("dbt", "data_engineering"),
-                                         ("Docker", "infra"), ("Airflow", "mlops")],
-            "ai_safety_researcher":     [("Python", "language"), ("PyTorch", "dl_framework"),
-                                         ("RLHF", "llm_technique"), ("NumPy", "data_analysis")],
-            "ai_product_manager":       [("Python", "language"), ("SQL", "language")],
-            "other":                    [("Python", "language"), ("SQL", "language")],
-        }
 
         engine   = get_sync_engine()
         is_sqlite = engine.dialect.name == "sqlite"
         jobs_t   = "jobs"      if is_sqlite else "market.jobs"
-        skills_t = "job_skills" if is_sqlite else "market.job_skills"
+        skills_t = found_skills(is_sqlite)
 
         # Fetch jobs with no skills yet AND also jobs with NULL role_category
         # (role classification runs for all un-classified jobs in the same pass)
@@ -124,10 +73,12 @@ def job_ingest(run) -> None:
                 WHERE NOT EXISTS (
                     SELECT 1 FROM {skills_t} s WHERE s.job_id = j.job_id
                 )
+                -- newest first, so that adverts without skills cannot hold up new ones
+                ORDER BY CASE WHEN j.first_seen_at IS NULL THEN 1 ELSE 0 END, j.first_seen_at DESC
             """)).fetchall()
 
         log.info("worker.ingest.nlp_start", jobs=len(rows))
-        nlp_stats = {"gate1": 0, "gate2": 0, "gate3": 0, "role_inference": 0}
+        nlp_stats = {"gate1": 0, "gate2": 0, "gate3": 0}
         job_store = JobStore()
 
         for done, row in enumerate(rows):
@@ -165,28 +116,7 @@ def job_ingest(run) -> None:
                             """), {"rc": role_cat, "el": exp_level, "jid": job_id})
                         conn.commit()
 
-                # ── Fallback: role-implied skills when description is too short ─
-                # Short snippets (<150 chars) genuinely won't have tech
-                # keywords to extract from, so inferring from the classified
-                # role at lower confidence is reasonable there. Deliberately
-                # NOT triggered just because all 3 gates found nothing on a
-                # long, detailed description — that used to silently inject
-                # generic per-role skills indistinguishable from real
-                # extraction, masking genuine extraction gaps instead of
-                # surfacing them. A long description with zero gate hits now
-                # stays as a real signal (no job_skills rows written) rather
-                # than being backfilled with a guess.
-                if should_use_role_implied_fallback(desc):
-                    implied_pairs = _ROLE_IMPLIED.get(role_cat, _ROLE_IMPLIED["other"])
-                    # Keep only skills NOT already found by taxonomy gates
-                    found_canonicals = {s[0] for s in skills}
-                    implied_skills = [
-                        (skill, cat, "role_inference", 0.6)
-                        for skill, cat in implied_pairs
-                        if skill not in found_canonicals
-                    ]
-                    skills = skills + implied_skills
-
+                # An advert that names no skill gets none. Never guess from the role.
                 if skills:
                     job_store.upsert_skills(job_id, skills)
                     for _, _, gate, _ in skills:
