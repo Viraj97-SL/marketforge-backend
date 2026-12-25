@@ -7,9 +7,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Ensure local src/ takes precedence over pip-installed marketforge-ai package
-ENV PYTHONPATH=/app/src
-
 # Copy deps first for layer caching
 
 # uv lives in its own environment, so nothing it needs ends up next to the app.
