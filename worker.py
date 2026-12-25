@@ -48,23 +48,21 @@ def should_use_role_implied_fallback(description: str) -> bool:
 
 # ── Job functions ──────────────────────────────────────────────────────────────
 
-def job_ingest() -> None:
+def job_ingest(run) -> None:
     """Full pipeline: scrape → NLP → market analysis → cache invalidation."""
-    from marketforge.memory.postgres import init_database, PipelineRunStore
+    from marketforge.memory.postgres import init_database
     from marketforge.utils.logger import setup_logging
-    from marketforge.utils.cost_tracker import CostTracker, use_cost_tracker
+    from marketforge.utils.cost_tracker import use_cost_tracker
     from marketforge.memory.redis_cache import DashboardCache
     from sqlalchemy import text
 
     setup_logging()
-    run_id = f"worker_{uuid.uuid4().hex[:8]}"
+    run_id = run.run_id
     log.info("worker.ingest.start", run_id=run_id)
 
     try:
         init_database()
-        cost_tracker = CostTracker(run_id=run_id)
-        run_store    = PipelineRunStore()
-        run_store.start(run_id, "worker_ingest")
+        cost_tracker = run.cost_tracker
 
         # ── Data collection (LangGraph Dept 1 pipeline) ───────────────────────
         from marketforge.agents.graphs.data_collection import run_data_collection_pipeline
@@ -211,10 +209,6 @@ def job_ingest() -> None:
         except Exception as cache_exc:
             log.warning("worker.ingest.cache_skip", error=str(cache_exc))
 
-        run_store.finish(run_id, status="success",
-                         jobs_scraped=summary.get("jobs_new", 0),
-                         jobs_new=summary.get("jobs_new", 0),
-                         llm_cost_usd=cost_tracker.total_usd)
         log.info("worker.ingest.done", run_id=run_id)
 
     except Exception as exc:
@@ -313,6 +307,30 @@ JOBS = {
 }
 
 
+def run_job(name: str) -> None:
+    """Run one job, record it and report it to Telegram (SPEC-006)."""
+    from marketforge.monitoring import monitored_run
+    if name == "cache":  # every 6 hours, and it only clears the cache
+        job_cache_refresh()
+        return
+    with monitored_run(name) as run:
+        if name == "ingest":
+            job_ingest(run)
+        else:
+            JOBS[name]()
+
+
+def run_ingest_and_due_jobs() -> None:
+    """Railway starts this worker only for ingest, so the other jobs follow it."""
+    from marketforge.monitoring import last_success_times, run_due_jobs
+    run_job("ingest")
+    for name in run_due_jobs(last_success_times()):
+        try:
+            run_job(name)
+        except Exception as exc:  # already reported; the next job must still run
+            log.error("worker.due_job_failed", job=name, error=type(exc).__name__)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="MarketForge pipeline worker")
     parser.add_argument("--run-now", choices=list(JOBS.keys()),
@@ -321,31 +339,34 @@ def main() -> None:
 
     if args.run_now:
         log.info("worker.manual_run", job=args.run_now)
-        JOBS[args.run_now]()
+        if args.run_now == "ingest":
+            run_ingest_and_due_jobs()
+        else:
+            run_job(args.run_now)
         return
 
     # ── Scheduled mode ────────────────────────────────────────────────────────
     scheduler = BlockingScheduler(timezone="UTC")
 
     # dag_ingest_primary — Tuesday + Thursday 07:00 UTC
-    scheduler.add_job(job_ingest, CronTrigger.from_crontab("0 7 * * 2,4"),
+    scheduler.add_job(run_job, args=["ingest"], trigger=CronTrigger.from_crontab("0 7 * * 2,4"),
                       id="ingest_primary", max_instances=1, coalesce=True)
 
     # dag_weekly_analysis — Monday 07:00 UTC
-    scheduler.add_job(job_weekly_analysis, CronTrigger.from_crontab("0 7 * * 1"),
+    scheduler.add_job(run_job, args=["analysis"], trigger=CronTrigger.from_crontab("0 7 * * 1"),
                       id="weekly_analysis", max_instances=1, coalesce=True)
 
     # dag_model_retrain — Sunday 02:00 UTC
-    scheduler.add_job(job_model_retrain, CronTrigger.from_crontab("0 2 * * 0"),
+    scheduler.add_job(run_job, args=["retrain"], trigger=CronTrigger.from_crontab("0 2 * * 0"),
                       id="model_retrain", max_instances=1, coalesce=True)
 
     # dag_dashboard_refresh — every 6 hours
-    scheduler.add_job(job_cache_refresh, CronTrigger.from_crontab("0 */6 * * *"),
+    scheduler.add_job(run_job, args=["cache"], trigger=CronTrigger.from_crontab("0 */6 * * *"),
                       id="cache_refresh", max_instances=1, coalesce=True)
 
     # dag_external_stats — 1st of the month, 03:00 UTC (ONS/GOV.UK sources update
     # far less often than our own scrape; sub-agents skip cheaply when nothing's new)
-    scheduler.add_job(job_external_stats, CronTrigger.from_crontab("0 3 1 * *"),
+    scheduler.add_job(run_job, args=["external_stats"], trigger=CronTrigger.from_crontab("0 3 1 * *"),
                       id="external_stats", max_instances=1, coalesce=True)
 
     log.info("worker.scheduler.started", jobs=[j.id for j in scheduler.get_jobs()])
@@ -360,6 +381,6 @@ if __name__ == "__main__":
     run_now_env = os.getenv("RUN_NOW_ON_START")
     if run_now_env and run_now_env in JOBS:
         log.info("worker.env_trigger", job=run_now_env)
-        JOBS[run_now_env]()
+        run_job(run_now_env)
         # Clear the var hint so next restart goes to scheduler mode
     main()
