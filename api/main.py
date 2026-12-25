@@ -1887,7 +1887,10 @@ async def health() -> HealthResponse:
 
     try:
         with engine.connect() as conn:
-            last_run = conn.execute(text(f"SELECT MAX(completed_at) FROM {runs_t}")).scalar()
+            last_run = conn.execute(text(
+                f"SELECT MAX(completed_at) FROM {runs_t} WHERE status = 'success'"
+                " AND dag_name IN ('worker_ingest', 'dag_ingest_primary')"
+            )).scalar()
             total_jobs= conn.execute(text(f"SELECT COUNT(*) FROM {jobs_t}")).scalar() or 0
     except Exception:
         return HealthResponse(status="degraded", last_ingestion=None, data_freshness_h=None, jobs_total=0, version="0.1.0")
