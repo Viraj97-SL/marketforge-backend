@@ -18,6 +18,7 @@ os.environ.setdefault("LOG_LEVEL",         "WARNING")
 import json
 import pytest
 from datetime import date, datetime, timedelta
+from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 
@@ -141,6 +142,22 @@ class TestHealthEndpoint:
         data = client.get("/api/v1/health").json()
         assert data["jobs_total"] >= 0
 
+    def test_only_a_successful_ingest_counts_as_fresh_data(self, client: TestClient) -> None:
+        from marketforge.memory.postgres import get_sync_engine
+
+        before = client.get("/api/v1/health").json()["last_ingestion"]
+        with get_sync_engine().begin() as conn:
+            conn.execute(text("""
+                INSERT INTO pipeline_runs (run_id, dag_name, status, started_at, completed_at)
+                VALUES ('late_failed', 'worker_ingest', 'failed', :now, :now),
+                       ('late_retrain', 'worker_retrain', 'success', :now, :now)
+            """), {"now": datetime.utcnow().isoformat()})
+        try:
+            assert client.get("/api/v1/health").json()["last_ingestion"] == before
+        finally:
+            with get_sync_engine().begin() as conn:
+                conn.execute(text("DELETE FROM pipeline_runs WHERE run_id LIKE 'late_%'"))
+
     def test_health_with_recent_run_shows_healthy(self, client):
         """With a pipeline run 1 hour ago the platform should be healthy."""
         data = client.get("/api/v1/health").json()
@@ -168,6 +185,24 @@ class TestMarketSnapshotEndpoint:
         assert resp.status_code == 404
 
 
+class TestSnapshotHistoryEndpoint:
+    def test_returns_200_and_role_category_all(self, client):
+        resp = client.get("/api/v1/market/snapshot-history")
+        assert resp.status_code == 200
+        assert resp.json()["role_category"] == "all"
+
+    def test_includes_seeded_week(self, client):
+        data = client.get("/api/v1/market/snapshot-history?weeks=5").json()
+        assert len(data["weeks"]) >= 1
+        row = data["weeks"][-1]
+        assert row["job_count"] == 2
+        assert row["salary_p50"] == 95000
+
+    def test_weeks_param_out_of_range_is_rejected(self, client):
+        resp = client.get("/api/v1/market/snapshot-history?weeks=999")
+        assert resp.status_code == 422
+
+
 # ── /api/v1/market/skills ──────────────────────────────────────────────────────
 
 class TestMarketSkillsEndpoint:
@@ -183,10 +218,15 @@ class TestMarketSkillsEndpoint:
         data = client.get("/api/v1/market/skills").json()
         assert isinstance(data["top_skills"], (dict, list))
 
-    def test_skills_unknown_role_falls_back_to_all(self, client):
-        resp = client.get("/api/v1/market/skills?role_category=unknown_role_xyz")
+    def test_skills_role_without_data_falls_back_to_all(self, client):
+        resp = client.get("/api/v1/market/skills?role_category=nlp_engineer")
         # Should fall back to 'all' snapshot, not 404
         assert resp.status_code == 200
+        assert resp.json()["rising_skills"] == ["LangGraph", "RAG"]
+
+    def test_skills_unknown_role_is_refused(self, client: TestClient) -> None:
+        resp = client.get("/api/v1/market/skills?role_category=unknown_role_xyz")
+        assert resp.status_code == 422
 
 
 # ── /api/v1/market/salary ──────────────────────────────────────────────────────
@@ -217,6 +257,92 @@ class TestMarketSalaryEndpoint:
         resp = client.get("/api/v1/market/salary?role_category=ml_engineer&experience_level=senior")
         # May 404 if no role-specific data, but should never 500
         assert resp.status_code in (200, 404)
+
+
+class TestJobsEndpointCurrency:
+    def test_usd_salary_is_left_out_not_shown_as_pounds(self, client):
+        from marketforge.memory.postgres import get_sync_engine
+        with get_sync_engine().begin() as conn:
+            conn.execute(text("""
+                INSERT OR IGNORE INTO jobs
+                  (job_id, dedup_hash, run_id, title, company, location, salary_min, salary_max,
+                   salary_currency, source, scraped_at)
+                VALUES ('usd_job', 'usd_job', 'test_run', 'ML Engineer', 'UsdCo', 'London', 200000, 250000,
+                        'USD', 'usd_source', :now)
+            """), {"now": datetime.utcnow().isoformat()})
+        [job] = client.get("/api/v1/jobs?source=usd_source").json()["jobs"]
+        assert (job["salary_min"], job["salary_max"]) == (None, None)
+
+
+class TestSalaryFilteredEndpointIntegrity:
+    """
+    Covers the ad-hoc _compute_salary_from_jobs() path (hit whenever
+    experience_level/location/work_model is not "all") — this used to have
+    NO currency filter and NO outlier defense at all, independent of and
+    weaker than SalaryIntelligenceAgent's. A day-rate-style mis-parse or a
+    stray USD-denominated row would silently skew every filtered slice the
+    frontend's /salary page renders (by role, by experience, by region, by
+    work model).
+    """
+
+    @pytest.fixture(scope="class", autouse=True)
+    def seed_currency_iqr_rows(self, populated_db):
+        from marketforge.memory.postgres import get_sync_engine
+        engine = get_sync_engine()
+        with engine.connect() as conn:
+            # 10 clean GBP rows, all role_category/experience_level shared
+            # so a single filtered query (non-"all" experience_level) hits
+            # the computed path and finds exactly these as its sample.
+            for i in range(10):
+                mid = 60_000 + i * 2_000  # 60k..78k
+                conn.execute(text("""
+                    INSERT OR IGNORE INTO jobs
+                      (job_id, dedup_hash, run_id, title, company, location, salary_min, salary_max,
+                       role_category, experience_level, work_model, source, description)
+                    VALUES (:jid, :jid, 'test_run', 'Test Role', 'TestCo', 'Remote', :sal, :sal,
+                            'ai_safety_researcher', 'mid', 'remote', 'test', 'test')
+                """), {"jid": f"iqr_clean_{i}", "sal": mid})
+            # 2 USD rows — must be excluded by the currency filter even
+            # though they'd otherwise pass every bound/IQR check.
+            for i in range(2):
+                conn.execute(text("""
+                    INSERT OR IGNORE INTO jobs
+                      (job_id, dedup_hash, run_id, title, company, location, salary_min, salary_max,
+                       role_category, experience_level, work_model, salary_currency, source, description)
+                    VALUES (:jid, :jid, 'test_run', 'Test Role', 'TestCo', 'Remote', 220000, 220000,
+                            'ai_safety_researcher', 'mid', 'remote', 'USD', 'test', 'test')
+                """), {"jid": f"iqr_usd_{i}"})
+            # 1 extreme GBP outlier — a day-rate-style mis-parse stand-in,
+            # must be excluded by the bound/IQR layer.
+            conn.execute(text("""
+                INSERT OR IGNORE INTO jobs
+                  (job_id, dedup_hash, run_id, title, company, location, salary_min, salary_max,
+                   role_category, experience_level, work_model, source, description)
+                VALUES ('iqr_outlier', 'iqr_outlier', 'test_run', 'Test Role', 'TestCo', 'Remote', 1000000, 1000000,
+                        'ai_safety_researcher', 'mid', 'remote', 'test', 'test')
+            """))
+            conn.commit()
+        return populated_db
+
+    def test_excludes_non_gbp_and_outlier_from_sample(self, client):
+        resp = client.get(
+            "/api/v1/market/salary?role_category=ai_safety_researcher&experience_level=mid"
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        # Only the 10 clean GBP rows should survive — the 2 USD rows and
+        # the 1 extreme outlier must not inflate the sample or the p50.
+        assert data["salary_sample_size"] == 10
+        assert 60_000 <= data["salary_p50"] <= 78_000
+
+    def test_work_model_filter_isolates_segment(self, client):
+        # Same seeded rows are all work_model='remote' — filtering to
+        # 'onsite' should find nothing from this segment (404, not a
+        # crash, and not a silent fallback to the unfiltered sample).
+        resp = client.get(
+            "/api/v1/market/salary?role_category=ai_safety_researcher&work_model=onsite"
+        )
+        assert resp.status_code == 404
 
 
 # ── /api/v1/market/trending ────────────────────────────────────────────────────
@@ -262,9 +388,16 @@ class TestCareerAnalyseSecurityGate:
 # ── /metrics (Prometheus) ─────────────────────────────────────────────────────
 
 class TestMetricsEndpoint:
-    def test_metrics_returns_200(self, client):
-        resp = client.get("/metrics")
+    def test_metrics_returns_200_with_the_token(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from marketforge.config.settings import settings
+        monkeypatch.setattr(settings.api, "metrics_token", "test-token")
+        resp = client.get("/metrics", headers={"Authorization": "Bearer test-token"})
         assert resp.status_code == 200
+
+    def test_metrics_returns_404_without_a_token(self, client: TestClient) -> None:
+        assert client.get("/metrics").status_code == 404
 
 
 # ── Security headers ──────────────────────────────────────────────────────────
