@@ -50,13 +50,13 @@ def fetch_live(url: str, origin: str | None = None) -> Reply:
         return Reply(error.code, "", url)
 
 
-class CheckFailed(Exception):
+class CheckFailedError(Exception):
     """The live site answered, but not as a working release should."""
 
 
 def _require(condition: object, problem: str) -> None:
     if not condition:
-        raise CheckFailed(problem)
+        raise CheckFailedError(problem)
 
 
 def _json_object(reply: Reply) -> dict[str, Any]:
@@ -64,9 +64,9 @@ def _json_object(reply: Reply) -> dict[str, Any]:
     try:
         data = json.loads(reply.body)
     except ValueError as error:
-        raise CheckFailed("the reply is not JSON") from error
+        raise CheckFailedError("the reply is not JSON") from error
     if not isinstance(data, dict):
-        raise CheckFailed("the reply is not a JSON object")
+        raise CheckFailedError("the reply is not a JSON object")
     return data
 
 
@@ -120,7 +120,7 @@ def run_checks(fetch: Fetch) -> dict[str, str]:
     for name, check in CHECKS.items():
         try:
             check(fetch)
-        except (CheckFailed, OSError) as error:  # OSError: refused, timed out, bad certificate
+        except (CheckFailedError, OSError) as error:  # OSError: refused, timed out, bad certificate
             problems[name] = str(error)
     return problems
 
