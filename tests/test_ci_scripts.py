@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts" / "ci"))
 
 import audit_dependencies as audit  # noqa: E402
+import check_core_location  # noqa: E402
 import check_core_sync as sync  # noqa: E402
 import check_imports  # noqa: E402
 
@@ -90,6 +91,20 @@ def test_every_import_in_the_worker_resolves():
     source = (ROOT / "worker.py").read_text(encoding="utf-8")
     assert "    from marketforge." in source, "worker.py no longer imports lazily: update this test"
     assert check_imports.broken_imports(source, "worker.py") == []
+
+
+# ── check_core_location ───────────────────────────────────────────────────────
+
+
+def test_modules_outside_the_installed_package_are_named(tmp_path):
+    installed = tmp_path / "site-packages" / "marketforge"
+    files = {
+        "marketforge": str(installed / "__init__.py"),
+        "marketforge.memory": str(tmp_path / "src" / "marketforge" / "memory" / "__init__.py"),
+        "marketforge.agents": None,
+    }
+    wrong = check_core_location.outside(files, installed)
+    assert [line.split(":")[0] for line in wrong] == ["marketforge.agents", "marketforge.memory"]
 
 
 # ── audit_dependencies ────────────────────────────────────────────────────────
