@@ -34,3 +34,15 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: "build(deps)"
+    ignore:
+      # The lock is made for Python 3.11, so only its digest may move.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]

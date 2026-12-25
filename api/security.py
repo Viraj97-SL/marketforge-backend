@@ -15,9 +15,14 @@ from typing import Callable, Mapping
 
 import structlog
 from fastapi import Request, Response, HTTPException
-from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from marketforge.utils.ip_hash import hash_ip
+from marketforge.web.client import client_address
+from marketforge.web.errors import ApiError, error_response
+from marketforge.web.policy import policy_for
+from marketforge.web.request_id import request_id_of
 
 logger = structlog.get_logger(__name__)
 
@@ -84,16 +89,12 @@ class BodySizeLimitMiddleware:
         limit = MAX_BODY_BYTES_BY_PATH.get(scope["path"], MAX_BODY_BYTES)
         declared = dict(scope["headers"]).get(b"content-length", b"0")
         if not declared.isdigit():
-            await self._refuse(400, "Invalid Content-Length")(scope, receive, send)
+            await error_response("bad_request", request_id_of(scope))(scope, receive, send)
             return
         if int(declared) > limit:
-            await self._refuse(413, "Request body too large")(scope, receive, send)
+            await error_response("body_too_large", request_id_of(scope))(scope, receive, send)
             return
         await self.app(scope, self._counted(receive, limit), send)
-
-    @staticmethod
-    def _refuse(status_code: int, detail: str) -> JSONResponse:
-        return JSONResponse(status_code=status_code, content={"detail": detail})
 
     @staticmethod
     def _counted(receive: Receive, limit: int) -> Receive:
@@ -105,52 +106,19 @@ class BodySizeLimitMiddleware:
             message = await receive()
             received += len(message.get("body", b""))
             if received > limit:
-                raise HTTPException(status_code=413, detail="Request body too large")
+                raise ApiError("body_too_large")
             return message
 
         return counted_receive
 
 
-# ── Rate limiting state (backed by Redis when available) ─────────────────────
-
-_rate_limit_fallback: dict[str, list[float]] = {}   # in-memory fallback
-
-
-def _check_rate_limit(ip: str, limit: int, window_seconds: int) -> bool:
-    """
-    Returns True if the request is within the rate limit, False if exceeded.
-    Uses Redis RateLimiter if available, falls back to in-memory dict.
-    """
-    try:
-        from marketforge.memory.redis_cache import RateLimiter
-        return RateLimiter().is_allowed(f"api:{ip}", limit=limit, window_seconds=window_seconds)
-    except Exception:
-        # In-memory fallback for local dev / Redis unavailable
-        now = time.time()
-        cutoff = now - window_seconds
-        history = _rate_limit_fallback.get(ip, [])
-        history = [t for t in history if t > cutoff]
-        if len(history) >= limit:
-            return False
-        history.append(now)
-        _rate_limit_fallback[ip] = history
-        return True
-
-
-# Rate limiting is handled by rate_limit_middleware in main.py (per-endpoint keys).
-# SecurityMiddleware focuses on headers, logging, and exception handling only.
-_RATE_LIMITS: dict[str, tuple[int, int]] = {}
-
-# Endpoints that run the security validation pipeline
-_SECURITY_VALIDATED_PATHS = {"/api/v1/career/analyse"}
-
-
 class SecurityMiddleware(BaseHTTPMiddleware):
     """
     Starlette middleware that enforces:
-    1. Per-IP rate limiting (Redis-backed, in-memory fallback)
-    2. Request logging with threat context
-    3. Security headers on all responses
+    1. Security and cache headers on all responses
+    2. A safe reply for errors that no handler caught
+
+    Rate limits are applied by rate_limit_middleware in main.py.
 
     Note: The deep input validation (injection detection, PII scrubbing)
     is handled by SecurityLeadAgent inside each endpoint handler, not here.
@@ -159,40 +127,14 @@ class SecurityMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         start = time.time()
-        client_ip = self._get_client_ip(request)
         path = request.url.path
-
-        # ── Rate limiting ─────────────────────────────────────────────────────
-        limit_config = _RATE_LIMITS.get(path)
-        if limit_config:
-            limit, window = limit_config
-            if not _check_rate_limit(client_ip, limit, window):
-                logger.warning(
-                    "security.rate_limited",
-                    ip=client_ip,
-                    path=path,
-                    limit=limit,
-                    window_s=window,
-                )
-                return JSONResponse(
-                    status_code=429,
-                    content={
-                        "error": "rate_limit_exceeded",
-                        "message": f"Too many requests. Limit: {limit} per {window}s.",
-                        "retry_after_seconds": window,
-                    },
-                    headers={"Retry-After": str(window)},
-                )
 
         # ── Process request ───────────────────────────────────────────────────
         try:
             response = await call_next(request)
         except Exception as exc:
-            logger.error("security.unhandled_exception", path=path, error=str(exc))
-            return JSONResponse(
-                status_code=500,
-                content={"error": "internal_server_error", "message": "An unexpected error occurred."},
-            )
+            logger.error("security.unhandled_exception", path=path, error_type=type(exc).__name__)
+            response = error_response("internal_error", request_id_of(request.scope))
 
         # ── Security headers ──────────────────────────────────────────────────
         duration_ms = round((time.time() - start) * 1000)
@@ -204,21 +146,19 @@ class SecurityMiddleware(BaseHTTPMiddleware):
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         response.headers["Permissions-Policy"]        = "geolocation=(), microphone=(), camera=()"
         response.headers["X-Response-Time-Ms"]        = str(duration_ms)
-        response.headers["Cache-Control"]             = "no-store" if path in _SECURITY_VALIDATED_PATHS else "public, max-age=300"
+        response.headers["Cache-Control"]             = self._cache_rule(path, response.status_code)
 
         if duration_ms > 10_000:
-            logger.warning("security.slow_request", path=path, ip=client_ip, ms=duration_ms)
+            logger.warning("security.slow_request", path=path, ip=hash_ip(client_address(request)), ms=duration_ms)
 
         return response
 
     @staticmethod
-    def _get_client_ip(request: Request) -> str:
-        """Extract real client IP. Railway appends the real client IP as the rightmost XFF entry."""
-        forwarded = request.headers.get("X-Forwarded-For")
-        if forwarded:
-            parts = [p.strip() for p in forwarded.split(",") if p.strip()]
-            return parts[-1] if parts else "unknown"
-        return request.client.host if request.client else "unknown"
+    def _cache_rule(path: str, status_code: int) -> str:
+        """Errors and replies made for one person are never kept by a cache."""
+        if status_code >= 400 or policy_for(path).no_store:
+            return "no-store"
+        return "public, max-age=300"
 
 
 # ── Dependency injection helpers for endpoint handlers ───────────────────────
@@ -232,12 +172,12 @@ async def validate_career_input(
     Runs the full SecurityLeadAgent pipeline on user input.
     Returns (accepted, sanitised_input, rejection_reason).
     """
-    client_ip = SecurityMiddleware._get_client_ip(request)
+    client_ip = client_address(request)
     try:
         from marketforge.agents.security.lead_agent import validate_user_input
         return await validate_user_input(raw_input, source_ip=client_ip)
     except Exception as exc:
-        logger.error("security.validate_career_input.failed", error=str(exc))
+        logger.error("security.validate_career_input.failed", error_type=type(exc).__name__)
         # Fail closed — reject on error rather than passing unsafe input
         return False, {}, "security_check_failed"
 
@@ -267,5 +207,5 @@ async def sanitise_output(text: str) -> tuple[str, list[str]]:
         from marketforge.agents.security.guardrails import validate_output
         return validate_output(text)
     except Exception as exc:
-        logger.warning("security.sanitise_output.failed", error=str(exc))
+        logger.warning("security.sanitise_output.failed", error_type=type(exc).__name__)
         return text, []

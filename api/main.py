@@ -14,10 +14,10 @@ Endpoints:
   GET  /api/v1/market/snapshot    — full weekly market snapshot
   GET  /api/v1/market/trending    — rising / declining skill lists
   GET  /api/v1/health             — pipeline health and data freshness
-  GET  /metrics                   — Prometheus metrics endpoint
+  GET  /metrics                   — Prometheus metrics endpoint (needs METRICS_TOKEN)
 
 All user inputs pass through SecurityGuardrails before any LLM call.
-All endpoints are rate-limited via Redis.
+Rate limits and access rules of every route: marketforge.web.policy.
 """
 from __future__ import annotations
 
@@ -25,20 +25,46 @@ import asyncio
 import os
 import re
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from datetime import date
 from typing import Annotated, Any, Literal
 
+# First, so that nothing can start a trace while the other modules load
+from marketforge.web.startup import clean_daily, disable_llm_tracing, limit_query_time
+disable_llm_tracing()
+
 import structlog
-from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi import FastAPI, File, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, StringConstraints
 
 from marketforge.agents.security.guardrails import clean_prompt_value, validate_input
 from marketforge.config.settings import settings
-from marketforge.memory.postgres import init_database
+from marketforge.memory.postgres import get_sync_engine, init_database
 from marketforge.memory.redis_cache import DashboardCache, RateLimiter
+from marketforge.memory.security_log import clean_security_log
+from marketforge.utils.ip_hash import rate_limit_id
 from marketforge.utils.logger import setup_logging
+from marketforge.web.cached_value import CachedValue
+from marketforge.web.client import client_address
+from marketforge.web.errors import ApiError, cv_error, error_response, install_error_handlers
+from marketforge.web.filters import (
+    MAX_PAGE,
+    DaysFilter,
+    LevelFilter,
+    LocationFilter,
+    PageFilter,
+    RoleFilter,
+    SkillListFilter,
+    SourceFilter,
+    WeekFilter,
+    WorkModelFilter,
+    is_set,
+)
+from marketforge.web.metrics_access import may_read_metrics
+from marketforge.web.policy import exceeded_limit, policy_for
+from marketforge.web.request_id import RequestIdMiddleware, request_id_of
 from api.security import (
     BodySizeLimitMiddleware,
     SecurityMiddleware,
@@ -73,15 +99,23 @@ async def lifespan(app: FastAPI):
             logger.error("api.startup.missing_secrets", missing=missing)
             raise RuntimeError(f"Missing required production env vars: {', '.join(missing)}")
     init_database()
+    engine = get_sync_engine()
+    await asyncio.to_thread(clean_security_log, engine)
+    limit_query_time(engine)
+    _health.clear()
     # Pre-warm SBERT so both gunicorn workers have the model loaded before
     # handling requests — prevents 30s+ cold-start on the first CV analysis.
     try:
         await asyncio.to_thread(_get_sbert)
         logger.info("sbert.warmed")
     except Exception as exc:
-        logger.warning("sbert.warm_failed", error=str(exc))
+        logger.warning("sbert.warm_failed", error_type=type(exc).__name__)
     logger.info("api.startup", version="0.1.0", env=settings.environment)
+    cleaning = asyncio.create_task(clean_daily(engine))
     yield
+    cleaning.cancel()
+    with suppress(asyncio.CancelledError):
+        await cleaning
     logger.info("api.shutdown")
 
 
@@ -93,8 +127,11 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
     docs_url="/docs" if not settings.is_production else None,
+    openapi_url="/openapi.json" if not settings.is_production else None,
     redoc_url=None,
 )
+
+install_error_handlers(app)
 
 _ALLOWED_ORIGINS = resolve_allowed_origins(os.getenv("ALLOWED_ORIGINS", ""), settings.is_production)
 # Optional, e.g. ^https://marketforge-frontend-[a-z0-9-]+\.vercel\.app$ for Vercel previews
@@ -107,7 +144,8 @@ _ALLOWED_ORIGIN_REGEX = os.getenv("ALLOWED_ORIGIN_REGEX") or None
 # when SecurityMiddleware is the inner layer.
 #
 # Correct ASGI stack (request path):
-#   SecurityMiddleware (outer) → CORSMiddleware → BodySizeLimitMiddleware → route handlers
+#   RequestIdMiddleware (outer) → rate_limit_middleware → SecurityMiddleware → CORSMiddleware →
+#   BodySizeLimitMiddleware → route handlers
 app.add_middleware(BodySizeLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
@@ -120,21 +158,11 @@ app.add_middleware(
 app.add_middleware(SecurityMiddleware)
 
 
-# ── IP extraction utility ─────────────────────────────────────────────────────
-
-def _get_client_ip(request: Request) -> str:
-    """Railway appends the real client IP as the rightmost X-Forwarded-For entry."""
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        parts = [p.strip() for p in forwarded.split(",") if p.strip()]
-        return parts[-1] if parts else "unknown"
-    return request.client.host if request.client else "unknown"
-
-
 # ── Rate limit middleware ─────────────────────────────────────────────────────
-# Registered via @app.middleware AFTER CORSMiddleware, so this is the OUTERMOST
-# layer: its own responses never pass through CORSMiddleware and must carry
-# CORS headers themselves, or browsers report a CORS error instead of the 429.
+# Registered via @app.middleware AFTER CORSMiddleware, so this is outside it and
+# refuses before any of the body is read. Its own responses never pass through
+# CORSMiddleware and must carry CORS headers themselves, or browsers report a
+# CORS error instead of the 429.
 
 def _cors_headers_for(request: Request) -> dict[str, str]:
     """Mirror CORSMiddleware's allow-list decision for responses produced outside it."""
@@ -150,33 +178,23 @@ def _cors_headers_for(request: Request) -> dict[str, str]:
     return {}
 
 
-def _rate_limited(request: Request) -> PlainTextResponse:
-    return PlainTextResponse("Rate limit exceeded", status_code=429, headers=_cors_headers_for(request))
-
-
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
-    ip  = _get_client_ip(request)
-    path = request.url.path
-
     # CORS preflights are answered by CORSMiddleware without reaching a handler —
     # don't spend rate-limit budget on them or block them when Redis is down
     if request.method == "OPTIONS" and "access-control-request-method" in request.headers:
-        pass
-    # CV analyse has its own per-endpoint limiter (3/hour) — skip middleware check
-    elif path == "/api/v1/career/cv-analyse":
-        pass
-    # Career advisor: 10 req/min (LLM-backed, expensive — fail closed without Redis)
-    elif path.startswith("/api/v1/career"):
-        if not limiter.is_allowed(f"career:{ip}", limit=10, window_seconds=60, fail_closed=True):
-            return _rate_limited(request)
+        return await call_next(request)
+    policy = policy_for(request.url.path)
+    exceeded = exceeded_limit(limiter, policy, rate_limit_id(client_address(request)))
+    if exceeded is None:
+        return await call_next(request)
+    logger.info("api.rate_limited", bucket=policy.bucket, limit=exceeded.requests, window_s=exceeded.window_s)
+    headers = {**_cors_headers_for(request), "Retry-After": str(exceeded.window_s)}
+    return error_response("rate_limited", request_id_of(request.scope), headers)
 
-    # Market data: 100 req/min (Redis-cached, cheap)
-    elif path.startswith("/api/v1/market"):
-        if not limiter.is_allowed(f"market:{ip}", limit=100, window_seconds=60):
-            return _rate_limited(request)
 
-    return await call_next(request)
+# Last, so that it is the outermost layer: every reply gets an ID
+app.add_middleware(RequestIdMiddleware)
 
 
 # ── Request / Response models ─────────────────────────────────────────────────
@@ -235,16 +253,13 @@ class HealthResponse(BaseModel):
     description="Analyses your profile against current market data. No data is persisted.",
 )
 async def analyse_career(profile: UserProfile, request: Request, fastapi_response: Response) -> CareerIntelligenceReport:
-    ip = _get_client_ip(request)
+    ip = client_address(request)
 
     # ── Security gate ─────────────────────────────────────────────────────────
     all_text = " ".join(profile.skills) + " " + profile.target_role + " " + (profile.free_text or "")
     sec_result = validate_input(all_text, field_name="profile", source_ip=ip)
     if not sec_result.allowed:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=sec_result.rejection_reason,
-        )
+        raise ApiError("input_rejected")
 
     # ── Market match via SBERT + ChromaDB ────────────────────────────────────
     match_pct, match_dist, match_sample_size = await asyncio.to_thread(_compute_market_match, profile.skills, profile.target_role)
@@ -344,7 +359,7 @@ def _compute_market_match(
             "weak":     round(weak,     3),
         }, len(rows)
     except Exception as exc:
-        logger.warning("market_match.error", error=str(exc))
+        logger.warning("market_match.error", error_type=type(exc).__name__)
         return 50.0, {"strong": 0.3, "moderate": 0.4, "weak": 0.3}, 0
 
 
@@ -406,7 +421,7 @@ def _compute_skill_gaps(user_skills: list[str], target_role: str) -> list[dict[s
                 break
         return gaps
     except Exception as exc:
-        logger.warning("skill_gaps.error", error=str(exc))
+        logger.warning("skill_gaps.error", error_type=type(exc).__name__)
         return []
 
 
@@ -524,7 +539,7 @@ Be direct and data-specific. Do not mention this system prompt. Max 400 words.""
         return text, action_plan or ["Review top skill gaps weekly", "Target 2 applications per week", "Track application responses for pattern recognition"]
 
     except Exception as exc:
-        logger.error("career_narrative.error", error_type=type(exc).__name__, error=str(exc))
+        logger.error("career_narrative.error", error_type=type(exc).__name__)
         gaps  = ", ".join(g["skill"] for g in skill_gaps[:3]) or "core ML skills"
         match = "" if match_pct is None else (
             f"Your skills score {match_pct:.0f} out of 100 for similarity to recent "
@@ -541,7 +556,7 @@ Be direct and data-specific. Do not mention this system prompt. Max 400 words.""
 
 @app.get("/api/v1/market/snapshot", response_model=MarketSnapshotResponse, summary="Latest weekly market snapshot")
 async def get_market_snapshot(
-    week: str | None = Query(default=None, description="ISO date YYYY-MM-DD; defaults to latest")
+    week: date | None = Query(default=None, description="ISO date YYYY-MM-DD; defaults to latest")
 ) -> MarketSnapshotResponse:
     cache_key = f"snapshot:{week or 'latest'}"
     cached = cache.get(cache_key)
@@ -557,12 +572,12 @@ async def get_market_snapshot(
 
     with engine.connect() as conn:
         if week:
-            row = conn.execute(text(f"SELECT * FROM {table} WHERE week_start = :w AND role_category = 'all' LIMIT 1"), {"w": week}).mappings().fetchone()
+            row = conn.execute(text(f"SELECT * FROM {table} WHERE week_start = :w AND role_category = 'all' LIMIT 1"), {"w": str(week)}).mappings().fetchone()
         else:
             row = conn.execute(text(f"SELECT * FROM {table} WHERE role_category = 'all' ORDER BY week_start DESC LIMIT 1")).mappings().fetchone()
 
     if not row:
-        raise HTTPException(status_code=404, detail="No market snapshot available")
+        raise ApiError("no_data")
 
     data = dict(row)
     for field in ("top_skills", "rising_skills", "declining_skills", "top_cities"):
@@ -616,9 +631,9 @@ async def get_snapshot_history(
 
 @app.get("/api/v1/market/skills", summary="Top skills by role category")
 async def get_top_skills(
-    role_category: str = Query(default="all"),
-    week: str | None   = Query(default=None),
-    days: int | None   = Query(default=None, description="Rolling window in days; omitted = all-time"),
+    role_category: RoleFilter        = "all",
+    week:          WeekFilter | None = None,
+    days:          DaysFilter | None = None,
 ) -> dict:
     cache_key = f"skills:{role_category}:{week or ('days:' + str(days) if days else 'alltime')}"
     cached    = cache.get(cache_key)
@@ -657,9 +672,9 @@ async def get_top_skills(
                     SELECT top_skills, rising_skills, declining_skills, week_start
                     FROM {table}
                     WHERE role_category = :rc AND week_start = :week
-                """), {"rc": role_category, "week": week}).mappings().fetchone()
+                """), {"rc": role_category, "week": str(week)}).mappings().fetchone()
             if not row:
-                raise HTTPException(status_code=404, detail=f"No data for role_category={role_category}, week={week}")
+                raise ApiError("no_data")
             data = dict(row)
             for k in ("top_skills", "rising_skills", "declining_skills"):
                 if isinstance(data.get(k), str):
@@ -689,7 +704,7 @@ async def get_top_skills(
             """)).mappings().fetchone()
 
     if not top_skills and not snap_row:
-        raise HTTPException(status_code=404, detail=f"No data for role_category={role_category}")
+        raise ApiError("no_data")
 
     snap = dict(snap_row) if snap_row else {}
     for k in ("rising_skills", "declining_skills"):
@@ -715,7 +730,7 @@ def _rolling_top_skills(engine, is_sqlite: bool, role_category: str, days: int |
     posted" field for a demand ranking.
     """
     from sqlalchemy import text
-    from datetime import date, timedelta
+    from datetime import timedelta
 
     jobs_t   = "jobs"       if is_sqlite else "market.jobs"
     skills_t = "job_skills" if is_sqlite else "market.job_skills"
@@ -747,7 +762,7 @@ def _rolling_top_skills(engine, is_sqlite: bool, role_category: str, days: int |
 
 @app.get("/api/v1/market/roles", summary="Top roles by job demand")
 async def get_top_roles(
-    days: int | None = Query(default=None, description="Rolling window in days; omitted = all-time"),
+    days: DaysFilter | None = None,
 ) -> dict:
     cache_key = f"roles:{'days:' + str(days) if days else 'alltime'}"
     cached    = cache.get(cache_key)
@@ -756,7 +771,7 @@ async def get_top_roles(
 
     from marketforge.memory.postgres import get_sync_engine
     from sqlalchemy import text
-    from datetime import date, timedelta
+    from datetime import timedelta
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
     jobs_t    = "jobs" if is_sqlite else "market.jobs"
@@ -908,12 +923,12 @@ async def get_skill_matrix() -> dict:
 
 @app.get("/api/v1/market/skill-history", summary="Per-skill weekly job-count history for sparklines")
 async def get_skill_history(
-    skills: str = Query(..., description="Comma-separated skill names"),
+    skills: SkillListFilter,
     weeks:  int = Query(default=8, ge=1, le=12),
 ) -> dict:
     skill_list = [s.strip() for s in skills.split(",") if s.strip()][:20]
     if not skill_list:
-        raise HTTPException(status_code=400, detail="skills query param must include at least one skill")
+        raise ApiError("bad_request")
 
     cache_key = f"skill_history:{','.join(sorted(skill_list))}:{weeks}"
     cached    = cache.get(cache_key)
@@ -960,10 +975,10 @@ async def get_skill_history(
 
 @app.get("/api/v1/market/salary", summary="Salary benchmarks")
 async def get_salary_benchmark(
-    role_category:    str = Query(default="all"),
-    experience_level: str = Query(default="all"),
-    location:         str = Query(default="all"),
-    work_model:       str = Query(default="all"),
+    role_category:    RoleFilter      = "all",
+    experience_level: LevelFilter     = "all",
+    location:         LocationFilter  = "all",
+    work_model:       WorkModelFilter = "all",
 ) -> dict:
     cache_key = f"salary:{role_category}:{experience_level}:{location}:{work_model}"
     cached    = cache.get(cache_key)
@@ -982,7 +997,7 @@ async def get_salary_benchmark(
     # data scale (~1.7k jobs) and is already correct for every other filter.
     result = _compute_salary_from_jobs(engine, is_sqlite, role_category, experience_level, location, work_model)
     if not result:
-        raise HTTPException(status_code=404, detail="No salary data available")
+        raise ApiError("no_data")
 
     cache.set(cache_key, result)
     return result
@@ -1064,7 +1079,6 @@ def _compute_salary_from_jobs(
     location: str,
     work_model: str = "all",
 ) -> dict | None:
-    from datetime import date
     from marketforge.utils.stats import percentile, MIN_SALARY_SAMPLE_SIZE
 
     try:
@@ -1081,16 +1095,16 @@ def _compute_salary_from_jobs(
             "week_start": str(date.today()),
         }
     except Exception as exc:
-        logger.warning("salary_from_jobs.error", error=str(exc))
+        logger.warning("salary_from_jobs.error", error_type=type(exc).__name__)
         return None
 
 
 @app.get("/api/v1/market/salary-histogram", summary="Binned distribution of stated salaries")
 async def get_salary_histogram(
-    role_category:    str = Query(default="all"),
-    experience_level: str = Query(default="all"),
-    location:         str = Query(default="all"),
-    work_model:       str = Query(default="all"),
+    role_category:    RoleFilter      = "all",
+    experience_level: LevelFilter     = "all",
+    location:         LocationFilter  = "all",
+    work_model:       WorkModelFilter = "all",
 ) -> dict:
     """£2,500-wide bins from £20k to £160k plus one overflow bin (£160k+,
     bounded at £300k by the same SALARY_MIDPOINT_MAX every other salary
@@ -1115,7 +1129,7 @@ async def get_salary_histogram(
     try:
         midpoints = _cleaned_salary_midpoints(engine, is_sqlite, role_category, experience_level, location, work_model)
     except Exception as exc:
-        logger.warning("salary_histogram.error", error=str(exc))
+        logger.warning("salary_histogram.error", error_type=type(exc).__name__)
         midpoints = []
 
     n = len(midpoints)
@@ -1154,7 +1168,7 @@ async def get_salary_histogram(
 
 @app.get("/api/v1/market/trending", summary="Rising and declining skills")
 async def get_trending_skills(
-    days: int = Query(default=7, description="Lookback window: 7, 14, or 30 days"),
+    days: DaysFilter = 7,
 ) -> dict:
     cache_key = f"trending:{days}"
     cached    = cache.get(cache_key)
@@ -1177,7 +1191,7 @@ async def get_trending_skills(
         """)).mappings().fetchall()
 
     if not rows:
-        raise HTTPException(status_code=404, detail="No trend data available")
+        raise ApiError("no_data")
 
     latest = dict(rows[0])
     for k in ("top_skills", "rising_skills", "declining_skills"):
@@ -1281,7 +1295,7 @@ async def get_cities() -> dict:
     from marketforge.connectors.places import city_of
     from marketforge.memory.postgres import get_sync_engine
     from sqlalchemy import text
-    from datetime import date, timedelta
+    from datetime import timedelta
 
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
@@ -1602,7 +1616,7 @@ async def get_entry_level_skill_shift() -> dict:
 
     from marketforge.memory.postgres import get_sync_engine
     from sqlalchemy import text
-    from datetime import date, timedelta
+    from datetime import timedelta
 
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
@@ -1657,7 +1671,7 @@ async def get_entry_level_universal_skills() -> dict:
 
     from marketforge.memory.postgres import get_sync_engine
     from sqlalchemy import text
-    from datetime import date, timedelta
+    from datetime import timedelta
 
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
@@ -1763,12 +1777,12 @@ async def get_entry_level_company_mix() -> dict:
 
 @app.get("/api/v1/jobs", summary="Browse indexed UK AI/ML job listings")
 async def get_jobs(
-    role_category:    str | None = Query(default=None, description="Filter by role category"),
-    work_model:       str | None = Query(default=None, description="remote / hybrid / onsite"),
-    experience_level: str | None = Query(default=None, description="junior / mid / senior / lead"),
-    source:           str | None = Query(default=None, description="adzuna / reed / etc."),
+    role_category:    RoleFilter      | None = None,
+    work_model:       WorkModelFilter | None = None,
+    experience_level: LevelFilter     | None = None,
+    source:           SourceFilter    | None = None,
     visa_only:        bool       = Query(default=False, description="Only jobs with visa sponsorship"),
-    page:             int        = Query(default=1, ge=1, description="Page number"),
+    page:             PageFilter = 1,
     page_size:        int        = Query(default=20, ge=1, le=100, description="Jobs per page"),
 ) -> dict:
     cache_key = f"jobs:{role_category}:{work_model}:{experience_level}:{source}:{visa_only}:{page}:{page_size}"
@@ -1787,13 +1801,13 @@ async def get_jobs(
     # Build WHERE clauses
     conditions = []
     params: dict = {}
-    if role_category and role_category != "all":
+    if is_set(role_category):
         conditions.append("j.role_category = :role")
         params["role"] = role_category
-    if work_model:
+    if is_set(work_model):
         conditions.append("j.work_model = :wm")
         params["wm"] = work_model
-    if experience_level:
+    if is_set(experience_level):
         conditions.append("j.experience_level = :el")
         params["el"] = experience_level
     if source:
@@ -1865,7 +1879,8 @@ async def get_jobs(
         "total":     int(total),
         "page":      page,
         "page_size": page_size,
-        "pages":     max(1, -(-int(total) // page_size)),  # ceiling div
+        # Ceiling division. The site links to the last page, so it is never one we refuse.
+        "pages":     min(MAX_PAGE, max(1, -(-int(total) // page_size))),
     }
     # Short TTL so freshly-scraped jobs appear quickly
     cache.set(cache_key, result)
@@ -1874,8 +1889,16 @@ async def get_jobs(
 
 # ── Health endpoint ───────────────────────────────────────────────────────────
 
+# Hosting and the website ask often, so the answer is reused for a few seconds
+_health: CachedValue[HealthResponse] = CachedValue(settings.api.health_cache_s)
+
+
 @app.get("/api/v1/health", response_model=HealthResponse, summary="Platform health")
 async def health() -> HealthResponse:
+    return _health.get(_read_health)
+
+
+def _read_health() -> HealthResponse:
     from marketforge.memory.postgres import get_sync_engine
     from sqlalchemy import text
     from datetime import datetime, timezone
@@ -1960,7 +1983,7 @@ class CVAnalysisReport(BaseModel):
     response_model=CVAnalysisReport,
     summary="CV upload → ATS score + career gap analysis",
     description=(
-        "Upload a CV (PDF or DOCX, max 5 MB) and receive an ATS compatibility score, "
+        "Upload a CV (PDF or DOCX, max 5 MB and 20 pages) and receive an ATS compatibility score, "
         "skill gap analysis, and a short/mid/long-term career plan. "
         "No CV data is stored — processing is in-memory only (GDPR compliant)."
     ),
@@ -1969,32 +1992,25 @@ async def analyse_cv(
     request:     Request,
     fastapi_response: Response,
     cv_file:     UploadFile = File(..., description="PDF or DOCX CV, max 5 MB"),
-    target_role: str        = "ml_engineer",
+    target_role: str        = Query(default="ml_engineer", max_length=100),
     consent:     bool       = False,
 ) -> CVAnalysisReport:
     from marketforge.cv.scanner  import scan_file
-    from marketforge.cv.parser   import parse_cv
+    from marketforge.cv.sandbox  import parse_cv_isolated
     from marketforge.cv.ats_scorer import score_cv
     from marketforge.cv.gdpr     import build_gdpr_context, ConsentNotGiven
 
-    ip = _get_client_ip(request)
-
-    # ── Rate limit: 3 CV analyses per IP per hour (expensive operation) ────────
-    if not limiter.is_allowed(f"cv_analyse:{ip}", limit=3, window_seconds=3600, fail_closed=True):
-        raise HTTPException(status_code=429, detail="CV analysis rate limit exceeded (3/hour)")
+    ip = client_address(request)   # the rate limit was applied before the upload was read
 
     # ── Validate target_role against injection ────────────────────────────────
     role_check = validate_input(target_role, field_name="target_role", source_ip=ip, max_length=100)
     if not role_check.allowed:
-        raise HTTPException(status_code=422, detail=role_check.rejection_reason)
+        raise ApiError("input_rejected")
     target_role = role_check.sanitised_text
 
     # ── GDPR consent gate ─────────────────────────────────────────────────────
     if not consent:
-        raise HTTPException(
-            status_code=403,
-            detail="GDPR consent is required. Set consent=true to confirm you agree to the privacy notice.",
-        )
+        raise ApiError("consent_required")
 
     # ── Read file into memory (never touch disk) ──────────────────────────────
     raw_bytes = await cv_file.read()
@@ -2002,16 +2018,13 @@ async def analyse_cv(
     # ── Security scan ─────────────────────────────────────────────────────────
     scan = await asyncio.to_thread(scan_file, raw_bytes)
     if not scan.allowed:
-        logger.warning("cv.endpoint.scan_rejected", reason=scan.rejection_reason, ip=ip)
-        raise HTTPException(
-            status_code=422,
-            detail=f"File rejected by security scan: {scan.rejection_reason}",
-        )
+        logger.warning("cv.endpoint.scan_rejected", reason=scan.rejection_reason)
+        raise cv_error(scan.rejection_reason)
 
     # ── Parse CV ──────────────────────────────────────────────────────────────
-    cv = await asyncio.to_thread(parse_cv, raw_bytes, scan.file_type)
+    cv = await asyncio.to_thread(parse_cv_isolated, raw_bytes, scan.file_type)
     if cv.error:
-        raise HTTPException(status_code=422, detail=f"CV could not be parsed: {cv.error}")
+        raise cv_error(cv.error)
 
     # A scanned/image-only PDF (or a near-blank document) "parses" without
     # raising — pdfplumber/pypdf/python-docx just return little or no text.
@@ -2020,20 +2033,13 @@ async def analyse_cv(
     # extraction actually failed. Gate on word count, not character count, so
     # a genuinely terse one-page CV isn't rejected.
     if len(cv.raw_text.split()) < MIN_CV_WORD_COUNT:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "No extractable text was found in this file. It may be a scanned "
-                "image rather than a text-based document — please upload a "
-                "text-based PDF or DOCX."
-            ),
-        )
+        raise ApiError("cv_no_text")
 
     # ── GDPR: strip PII before any further processing ─────────────────────────
     try:
         gdpr_ctx = build_gdpr_context(cv.raw_text, scan.file_hash, consent=True)
     except ConsentNotGiven:
-        raise HTTPException(status_code=403, detail="Consent check failed")
+        raise ApiError("consent_required")
 
     # Replace raw_text with scrubbed version; drop original reference
     cv.raw_text = gdpr_ctx.scrubbed_text
@@ -2198,7 +2204,7 @@ Respond with ONLY the 2 sentences — no labels, no preamble."""
             logger.warning("cv.gap_plan.narrative_rejected", reason="named skill outside computed gap list")
 
     except Exception as exc:
-        logger.error("cv.gap_plan.error", error=str(exc))
+        logger.error("cv.gap_plan.error", error_type=type(exc).__name__)
         # narrative already holds the deterministic default — nothing else to do
 
     return CVGapPlan(short_term=short_term, mid_term=mid_term, long_term=long_term), narrative
@@ -2208,11 +2214,8 @@ Respond with ONLY the 2 sentences — no labels, no preamble."""
 
 @app.get("/metrics", response_class=PlainTextResponse, include_in_schema=False)
 async def metrics(request: Request) -> str:
-    token = os.getenv("METRICS_TOKEN", "")
-    if token:
-        auth = request.headers.get("Authorization", "")
-        if auth != f"Bearer {token}":
-            return PlainTextResponse("Forbidden", status_code=403)
+    if not may_read_metrics(request.headers.get("Authorization")):
+        raise ApiError("not_found")
     try:
         from prometheus_client import generate_latest
         return generate_latest().decode("utf-8")

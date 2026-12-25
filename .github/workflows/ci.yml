@@ -190,6 +190,17 @@ jobs:
           done
           docker logs api
           exit 1
+      - name: The image runs without root rights and has its model
+        run: |
+          docker run --rm --network none -e HF_HUB_OFFLINE=1 backend:ci sh -c '
+            test "$(id -u)" -eq 10001 && ! touch /app/worker.py 2>/dev/null
+            python -c "
+          from sentence_transformers import SentenceTransformer
+          from marketforge.config.settings import DATA_DIR, OUTPUT_DIR
+          SentenceTransformer(\"all-MiniLM-L6-v2\")
+          for folder in (DATA_DIR, OUTPUT_DIR):
+              (folder / \"check\").touch()
+          "'
       - name: The worker starts its scheduler
         run: |
           status=0
