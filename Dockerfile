@@ -10,6 +10,8 @@ WORKDIR /app
 # Ensure local src/ takes precedence over pip-installed marketforge-ai package
 ENV PYTHONPATH=/app/src
 
+# Copy deps first for layer caching
+
 # uv lives in its own environment, so nothing it needs ends up next to the app.
 # Compile to bytecode at build time, as pip does: it keeps start-up fast.
 ENV UV_COMPILE_BYTECODE=1 UV_NO_CACHE=1 UV_TORCH_BACKEND=cpu
@@ -18,7 +20,6 @@ RUN python -m venv /opt/uv \
     && /opt/uv/bin/pip install --no-cache-dir --require-hashes -r requirements-build.txt \
     && ln -s /opt/uv/bin/uv /usr/local/bin/uv
 
-# Copy deps first for layer caching.
 # Every package, including the spaCy model, at the locked version and hash.
 COPY requirements-lock.txt .
 RUN uv pip install --system --require-hashes --build-constraints requirements-build.txt \
