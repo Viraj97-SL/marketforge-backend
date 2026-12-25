@@ -64,7 +64,10 @@ marketforge-backend/
 ├── tests/               # API integration tests
 ├── Dockerfile           # Multi-stage build; pre-installs heavy deps for layer caching
 ├── railway.toml         # Railway service config (api + worker services)
-├── requirements.txt     # Heavy dependency pre-install (avoids cold rebuild every deploy)
+├── requirements.txt       # What the backend needs, and the core commit pin
+├── requirements-lock.txt  # Exact versions and hashes the image installs (generated)
+├── requirements-build.txt # Hashed build tools: uv, hatchling, setuptools (from requirements-build.in)
+├── requirements-ci.txt    # Test tools, CI only
 └── pyproject.toml       # Slim manifest — core installed from git
 ```
 
@@ -80,6 +83,18 @@ marketforge-ai @ git+https://github.com/Viraj97-SL/marketforge-ai.git@<commit-ha
 ```
 
 `pyproject.toml` deliberately does **not** redeclare this dependency. It used to, pinned to a branch name — that duplicate declaration silently drifted stale and broke every Railway build (see Recent Updates, 2026-09-03) until it was removed. `sync-repos.sh` (in `marketforge-ai`) keeps the commit hash current whenever files are synced between the two repos.
+
+### Locked versions
+
+The image and CI install `requirements-lock.txt` with hashes required and the CPU build of PyTorch, then the core package from its pinned commit with `--no-deps`. Building one commit twice therefore gives the same versions.
+
+After changing `requirements.txt` or `pyproject.toml`, or after moving the core pin to a commit with other dependencies, run this and commit the result (CI fails if the lock is out of date):
+
+```bash
+pip install uv==0.11.32
+python scripts/ci/lock.py            # keeps every locked version that still fits
+python scripts/ci/lock.py --upgrade  # or: move everything to the newest versions
+```
 
 ---
 

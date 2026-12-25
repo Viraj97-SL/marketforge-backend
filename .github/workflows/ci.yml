@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  UV_VERSION: "0.11.32"
+  UV_VERSION: "0.11.32"   # the same version as in requirements-build.in
   UV_TORCH_BACKEND: cpu   # the CUDA build adds gigabytes and no GPU is used
 
 jobs:
@@ -41,8 +41,21 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-      - name: Install requirements
-        run: uv pip install --system -r requirements.txt -r pyproject.toml -r requirements-ci.txt
+      - name: Install the locked requirements, then core, as the Dockerfile does
+        run: |
+          uv pip install --system --require-hashes --build-constraints requirements-build.txt -r requirements-lock.txt
+          uv pip install --system --no-deps --build-constraints requirements-build.txt "$(grep '^marketforge-ai @' requirements.txt)"
+          uv pip freeze --system | sort > "$RUNNER_TEMP/locked.txt"
+      - name: Install the test tools without moving a locked version
+        run: |
+          uv pip install --system -r requirements-ci.txt
+          uv pip freeze --system | sort > "$RUNNER_TEMP/with-tools.txt"
+          moved=$(comm -23 "$RUNNER_TEMP/locked.txt" "$RUNNER_TEMP/with-tools.txt")
+          if [ -n "$moved" ]; then
+            echo "::error::the test tools changed locked packages: $moved"
+            exit 1
+          fi
+          uv pip check --system
       - name: Import the API and the worker
         run: python -c "import api.main, worker"
       - name: Resolve every import, including those inside functions
@@ -109,9 +122,75 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-      - name: Resolve the versions a build would install now
-        run: uv pip compile --quiet requirements.txt pyproject.toml -o "$RUNNER_TEMP/resolved.txt"
-      - name: Audit them
+      - name: Audit the locked versions
         run: |
           uv tool install --quiet pip-audit==2.10.1
-          python scripts/ci/audit_dependencies.py "$RUNNER_TEMP/resolved.txt"
+          python scripts/ci/audit_dependencies.py requirements-lock.txt
+
+  lockfile:
+    name: Lockfile is current
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Compile again and compare
+        run: python scripts/ci/lock.py --check
+
+  image:
+    name: Production image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Build
+        run: |
+          docker build -t backend:ci .
+          docker image inspect backend:ci --format 'Image size: {{.Size}} bytes'
+      - name: A second install gives the same versions
+        run: |
+          uv venv --quiet --python 3.11 "$RUNNER_TEMP/second"
+          export VIRTUAL_ENV="$RUNNER_TEMP/second"
+          uv pip install --quiet --require-hashes --build-constraints requirements-build.txt -r requirements-lock.txt
+          uv pip install --quiet --no-deps --build-constraints requirements-build.txt "$(grep '^marketforge-ai @' requirements.txt)"
+          uv pip freeze | sort > "$RUNNER_TEMP/second.txt"
+          # pip and wheel belong to the base image, not to the lock.
+          docker run --rm --network none backend:ci uv pip freeze --system --exclude-editable \
+            | grep -vE '^(pip|wheel)==' | sort > "$RUNNER_TEMP/image.txt"
+          diff "$RUNNER_TEMP/image.txt" "$RUNNER_TEMP/second.txt"
+          echo "Same $(wc -l < "$RUNNER_TEMP/image.txt") packages in both"
+      - name: The API starts and answers, without a network
+        run: |
+          docker run -d --name api --network none \
+            -e DATABASE_URL_SYNC=sqlite:////tmp/ci.db -e DATABASE_URL=sqlite+aiosqlite:////tmp/ci.db \
+            -e REDIS_URL=redis://127.0.0.1:19999/15 -e GEMINI_API_KEY=test_key_not_real \
+            -e LANGCHAIN_TRACING_V2=false -e ENVIRONMENT=development -e HF_HUB_OFFLINE=1 backend:ci
+          for _ in $(seq 60); do
+            if docker exec api curl -fsS http://127.0.0.1:8000/api/v1/health; then exit 0; fi
+            sleep 2
+          done
+          docker logs api
+          exit 1
+      - name: The worker starts its scheduler
+        run: |
+          status=0
+          docker run --rm --network none -e DATABASE_URL_SYNC=sqlite:////tmp/ci.db \
+            -e LANGCHAIN_TRACING_V2=false backend:ci timeout 20 python worker.py > worker.log 2>&1 || status=$?
+          cat worker.log
+          grep -q worker.scheduler.started worker.log
+          test "$status" -eq 124   # stopped by timeout, so it was still running
