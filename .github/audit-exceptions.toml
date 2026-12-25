@@ -1,0 +1,65 @@
+# Known vulnerabilities that do not fail CI, each for at most 90 days.
+# Read by scripts/ci/audit_dependencies.py. An expired entry fails CI: look for a
+# fixed version first, and extend the date only with a reason that is still true.
+#
+# On 2026-12-25 none of these has a fixed version.
+
+[[exception]]
+id = "CVE-2026-92786"
+package = "lightgbm"
+reason = "Needs a malicious model text file. The worker trains its own model and never loads one from outside."
+expires = 2027-03-24
+
+[[exception]]
+id = "CVE-2026-45829"
+package = "chromadb"
+reason = "Only reachable through a Chroma server. The one use here is a local PersistentClient in the ops monitor; no server is started."
+expires = 2027-03-24
+
+[[exception]]
+id = "CVE-2026-45830"
+package = "chromadb"
+reason = "Only reachable through a Chroma server. The one use here is a local PersistentClient in the ops monitor; no server is started."
+expires = 2027-03-24
+
+[[exception]]
+id = "CVE-2026-45831"
+package = "chromadb"
+reason = "Only reachable through a Chroma server. The one use here is a local PersistentClient in the ops monitor; no server is started."
+expires = 2027-03-24
+
+[[exception]]
+id = "CVE-2026-45833"
+package = "chromadb"
+reason = "Only reachable through a Chroma server. The one use here is a local PersistentClient in the ops monitor; no server is started."
+expires = 2027-03-24
+
+[[exception]]
+id = "CVE-2026-111182"
+package = "orjson"
+reason = "Installed only because chromadb needs it. This code never calls orjson, and the API serialises with the standard library and pydantic."
+expires = 2027-03-24
+
+[[exception]]
+id = "CVE-2026-111186"
+package = "orjson"
+reason = "Installed only because chromadb needs it. This code never calls orjson, and the API serialises with the standard library and pydantic."
+expires = 2027-03-24
+
+[[exception]]
+id = "CVE-2026-111189"
+package = "orjson"
+reason = "Installed only because chromadb needs it. This code never calls orjson, and the API serialises with the standard library and pydantic."
+expires = 2027-03-24
+
+[[exception]]
+id = "CVE-2026-120506"
+package = "orjson"
+reason = "Installed only because chromadb needs it. This code never calls orjson, and the API serialises with the standard library and pydantic."
+expires = 2027-03-24
+
+[[exception]]
+id = "CVE-2026-137940"
+package = "pillow"
+reason = "Needs ImageMath division on a crafted image. This code never calls ImageMath; pillow comes with pdfplumber, streamlit and matplotlib."
+expires = 2027-03-24

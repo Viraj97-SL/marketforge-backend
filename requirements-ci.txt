@@ -1,0 +1,6 @@
+# Test tools for CI, pinned so that a new release cannot turn a check red.
+# Not installed in the production image.
+pytest==9.2.0
+pytest-asyncio==1.5.0
+pytest-cov==7.1.0
+httpx>=0.27.0        # FastAPI's TestClient; the version comes from requirements.txt

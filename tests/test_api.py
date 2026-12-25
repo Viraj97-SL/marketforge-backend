@@ -192,6 +192,19 @@ class TestMarketSkillsEndpoint:
 # ── /api/v1/market/salary ──────────────────────────────────────────────────────
 
 class TestMarketSalaryEndpoint:
+    @pytest.fixture(scope="class", autouse=True)
+    def seed_enough_salaries(self, populated_db):
+        """The endpoint answers 404 below MIN_SALARY_SAMPLE_SIZE, so seed that many."""
+        from marketforge.memory.postgres import get_sync_engine
+        from marketforge.utils.stats import MIN_SALARY_SAMPLE_SIZE
+        with get_sync_engine().begin() as conn:
+            for i in range(MIN_SALARY_SAMPLE_SIZE):
+                conn.execute(text("""
+                    INSERT OR IGNORE INTO jobs
+                      (job_id, dedup_hash, run_id, title, company, location, salary_min, salary_max, source)
+                    VALUES (:jid, :jid, 'test_run', 'ML Engineer', 'SeedCo', 'London', :low, :high, 'test')
+                """), {"jid": f"salary_seed_{i}", "low": 60_000 + i * 1_000, "high": 80_000 + i * 1_000})
+
     def test_salary_returns_200(self, client):
         resp = client.get("/api/v1/market/salary")
         assert resp.status_code == 200
