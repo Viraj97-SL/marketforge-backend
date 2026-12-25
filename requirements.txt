@@ -3,7 +3,7 @@
 # APScheduler replaces Airflow. Railway provides PostgreSQL + Redis.
 
 # ── Core package (agents, graphs, ML, NLP) ───────────────────────────────────
-marketforge-ai @ git+https://github.com/Viraj97-SL/marketforge-ai.git@50545da7d633a574a75cea11f02933cf5d21466c
+marketforge-ai @ git+https://github.com/Viraj97-SL/marketforge-ai.git@9e12c132dc477e9309880b4bbd3f600ee4cfe414
 
 # ── Agent Orchestration ──────────────────────────────────────────────────────
 langgraph>=0.2.0
