@@ -174,6 +174,10 @@ jobs:
             | grep -vE '^(pip|wheel)==' | sort > "$RUNNER_TEMP/image.txt"
           diff "$RUNNER_TEMP/image.txt" "$RUNNER_TEMP/second.txt"
           echo "Same $(wc -l < "$RUNNER_TEMP/image.txt") packages in both"
+      - name: The core package is loaded from the installed copy
+        run: |
+          docker run --rm --network none -e DATABASE_URL_SYNC=sqlite:////tmp/ci.db -e LANGCHAIN_TRACING_V2=false \
+            backend:ci sh -c 'echo "PYTHONPATH=$PYTHONPATH"; ls src 2>/dev/null; python scripts/ci/check_core_location.py'
       - name: The API starts and answers, without a network
         run: |
           docker run -d --name api --network none \
