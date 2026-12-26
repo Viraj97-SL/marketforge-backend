@@ -14,6 +14,7 @@ Endpoints:
   GET  /api/v1/market/snapshot    — full weekly market snapshot
   GET  /api/v1/market/trending    — rising / declining skill lists
   GET  /api/v1/health             — pipeline health and data freshness
+  POST /mcp                       — the market figures as tools for Claude (marketforge.market_mcp)
   GET  /metrics                   — Prometheus metrics endpoint (needs METRICS_TOKEN)
 
 All user inputs pass through SecurityGuardrails before any LLM call.
@@ -38,10 +39,12 @@ import structlog
 from fastapi import FastAPI, File, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
+from starlette.routing import Route
 from pydantic import BaseModel, Field, StringConstraints
 
 from marketforge.agents.security.guardrails import clean_prompt_value, validate_input
 from marketforge.config.settings import settings
+from marketforge.market_mcp import MarketData, MarketTools, McpEndpoint, build_server
 from marketforge.memory.postgres import get_sync_engine, init_database
 from marketforge.memory.redis_cache import DashboardCache, RateLimiter
 from marketforge.memory.security_log import clean_security_log
@@ -113,7 +116,8 @@ async def lifespan(app: FastAPI):
         logger.warning("sbert.warm_failed", error_type=type(exc).__name__)
     logger.info("api.startup", version="0.1.0", env=settings.environment)
     cleaning = asyncio.create_task(clean_daily(engine))
-    yield
+    async with mcp_endpoint.running(settings.api.mcp_enabled):
+        yield
     cleaning.cancel()
     with suppress(asyncio.CancelledError):
         await cleaning
@@ -731,10 +735,58 @@ def _rolling_top_skills(engine, is_sqlite: bool, role_category: str, days: int |
     posted" field for a demand ranking.
     """
     from sqlalchemy import text
-    from datetime import timedelta
 
     jobs_t   = "jobs"       if is_sqlite else "market.jobs"
     skills_t = found_skills(is_sqlite)
+    where, params = _rolling_filter(is_sqlite, role_category, days)
+
+    with engine.connect() as conn:
+        rows = conn.execute(text(f"""
+            SELECT js.skill, COUNT(DISTINCT js.job_id) AS cnt
+            FROM {skills_t} js JOIN {jobs_t} j ON j.job_id = js.job_id
+            {where}
+            GROUP BY js.skill ORDER BY cnt DESC
+        """), params).fetchall()
+
+    return {skill: cnt for skill, cnt in rows}
+
+
+def _counted_skills(role_category: str, days: int | None) -> dict:
+    """The ranking of _rolling_top_skills and the number of adverts behind it, cached as one."""
+    from marketforge.memory.postgres import get_sync_engine
+
+    cache_key = f"counted_skills:{role_category}:{days}"
+    if cached := cache.get(cache_key):
+        return cached
+    engine = get_sync_engine()
+    result = {
+        "sample_size": _rolling_sample(role_category, days),
+        "top_skills":  _rolling_top_skills(engine, engine.dialect.name == "sqlite", role_category, days),
+    }
+    cache.set(cache_key, result)
+    return result
+
+
+def _rolling_sample(role_category: str, days: int | None) -> int:
+    """Number of adverts that _rolling_top_skills counts over."""
+    from marketforge.memory.postgres import get_sync_engine
+    from sqlalchemy import text
+
+    engine    = get_sync_engine()
+    is_sqlite = engine.dialect.name == "sqlite"
+    where, params = _rolling_filter(is_sqlite, role_category, days)
+    with engine.connect() as conn:
+        return conn.execute(text(f"""
+            SELECT COUNT(DISTINCT js.job_id)
+            FROM {found_skills(is_sqlite)} js
+            JOIN {"jobs" if is_sqlite else "market.jobs"} j ON j.job_id = js.job_id
+            {where}
+        """), params).scalar() or 0
+
+
+def _rolling_filter(is_sqlite: bool, role_category: str, days: int | None) -> tuple[str, dict]:
+    """The WHERE clause, and its values, for a role and a rolling window."""
+    from datetime import timedelta
 
     conditions = []
     params: dict = {}
@@ -748,17 +800,7 @@ def _rolling_top_skills(engine, is_sqlite: bool, role_category: str, days: int |
         else:
             conditions.append("COALESCE(j.posted_date, j.scraped_at::date) >= :since")
         params["since"] = since
-    where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-
-    with engine.connect() as conn:
-        rows = conn.execute(text(f"""
-            SELECT js.skill, COUNT(DISTINCT js.job_id) AS cnt
-            FROM {skills_t} js JOIN {jobs_t} j ON j.job_id = js.job_id
-            {where}
-            GROUP BY js.skill ORDER BY cnt DESC
-        """), params).fetchall()
-
-    return {skill: cnt for skill, cnt in rows}
+    return (f"WHERE {' AND '.join(conditions)}" if conditions else ""), params
 
 
 @app.get("/api/v1/market/roles", summary="Top roles by job demand")
@@ -1011,6 +1053,7 @@ def _cleaned_salary_midpoints(
     experience_level: str,
     location: str,
     work_model: str = "all",
+    city: str | None = None,
 ) -> list[float]:
     """Sorted, outlier-cleaned salary midpoints for the given filters — the
     single source of truth for every salary stat derived from market.jobs
@@ -1057,6 +1100,10 @@ def _cleaned_salary_midpoints(
         conditions.append("work_model = :wm")
         params["wm"] = work_model.lower()
 
+    if city:
+        with engine.connect() as conn:
+            _only_in_city(conn, table, city, "location", conditions, params)
+
     where = " AND ".join(conditions)
 
     with engine.connect() as conn:
@@ -1072,6 +1119,38 @@ def _cleaned_salary_midpoints(
     return midpoints
 
 
+def _salary_in_city(role_category: str, experience_level: str, city: str | None, work_model: str) -> dict | None:
+    """The salary benchmark, for a city as we count it. None when too few adverts state their pay."""
+    from marketforge.memory.postgres import get_sync_engine
+    from marketforge.utils.stats import MIN_SALARY_SAMPLE_SIZE
+
+    cache_key = f"salary_in_city:{role_category}:{experience_level}:{city}:{work_model}"
+    if cached := cache.get(cache_key):
+        return cached
+    engine    = get_sync_engine()
+    is_sqlite = engine.dialect.name == "sqlite"
+    midpoints = _cleaned_salary_midpoints(
+        engine, is_sqlite, role_category, experience_level, "all", work_model, city
+    )
+    if len(midpoints) < MIN_SALARY_SAMPLE_SIZE:
+        return None
+    result = _salary_summary(midpoints)
+    cache.set(cache_key, result)
+    return result
+
+
+def _salary_summary(midpoints: list[float]) -> dict:
+    from marketforge.utils.stats import percentile
+
+    return {
+        "salary_p25": percentile(midpoints, 25),
+        "salary_p50": percentile(midpoints, 50),
+        "salary_p75": percentile(midpoints, 75),
+        "salary_sample_size": len(midpoints),
+        "week_start": str(date.today()),
+    }
+
+
 def _compute_salary_from_jobs(
     engine,
     is_sqlite: bool,
@@ -1080,21 +1159,13 @@ def _compute_salary_from_jobs(
     location: str,
     work_model: str = "all",
 ) -> dict | None:
-    from marketforge.utils.stats import percentile, MIN_SALARY_SAMPLE_SIZE
+    from marketforge.utils.stats import MIN_SALARY_SAMPLE_SIZE
 
     try:
         midpoints = _cleaned_salary_midpoints(engine, is_sqlite, role_category, experience_level, location, work_model)
-        n = len(midpoints)
-        if n < MIN_SALARY_SAMPLE_SIZE:
+        if len(midpoints) < MIN_SALARY_SAMPLE_SIZE:
             return None
-
-        return {
-            "salary_p25": percentile(midpoints, 25),
-            "salary_p50": percentile(midpoints, 50),
-            "salary_p75": percentile(midpoints, 75),
-            "salary_sample_size": n,
-            "week_start": str(date.today()),
-        }
+        return _salary_summary(midpoints)
     except Exception as exc:
         logger.warning("salary_from_jobs.error", error_type=type(exc).__name__)
         return None
@@ -1221,6 +1292,25 @@ def _places_abroad(conn: Any, jobs_table: str) -> list[str]:
 
     rows = conn.execute(text(f"SELECT DISTINCT location FROM {jobs_table} WHERE location IS NOT NULL"))
     return [location for (location,) in rows if is_outside_uk(location)]
+
+
+def _only_in_city(
+    conn: Any, jobs_table: str, city: str, column: str, conditions: list[str], params: dict
+) -> None:
+    """Add the condition for a city. A text search would find "Yorkshire" for York."""
+    places = _places_in(conn, jobs_table, city)
+    names = [f"place_{i}" for i in range(len(places))]
+    conditions.append(f"{column} IN (:{', :'.join(names)})" if names else "1 = 0")
+    params.update(zip(names, places, strict=True))
+
+
+def _places_in(conn: Any, jobs_table: str, city: str) -> list[str]:
+    """Stored locations that are counted under a city."""
+    from marketforge.connectors.places import city_of
+    from sqlalchemy import text
+
+    rows = conn.execute(text(f"SELECT DISTINCT location FROM {jobs_table} WHERE location IS NOT NULL"))
+    return [location for (location,) in rows if city_of(location) == city]
 
 
 @app.get("/api/v1/market/hiring-velocity", summary="Hiring velocity by role")
@@ -1776,12 +1866,32 @@ async def get_jobs(
     page:             PageFilter = 1,
     page_size:        int        = Query(default=20, ge=1, le=100, description="Jobs per page"),
 ) -> dict:
+    return _find_jobs(role_category, work_model, experience_level, source, visa_only, page, page_size)
+
+
+def _find_jobs(
+    role_category:    str | None = None,
+    work_model:       str | None = None,
+    experience_level: str | None = None,
+    source:           str | None = None,
+    visa_only:        bool       = False,
+    page:             int        = 1,
+    page_size:        int        = 20,
+    *,
+    city:             str | None = None,
+    skill:            str | None = None,
+    seen_days:        int | None = None,
+) -> dict:
+    """A page of adverts. City and skill must be names that we count, not typed text."""
     cache_key = f"jobs:{role_category}:{work_model}:{experience_level}:{source}:{visa_only}:{page}:{page_size}"
+    if city or skill or seen_days:
+        cache_key += f":{city}:{skill}:{seen_days}"
     cached = cache.get(cache_key)
     if cached:
         return cached
 
     from marketforge.memory.postgres import get_sync_engine
+    from datetime import timedelta
     from sqlalchemy import text
 
     engine    = get_sync_engine()
@@ -1806,9 +1916,17 @@ async def get_jobs(
         params["src"] = source
     if visa_only:
         conditions.append("j.offers_sponsorship = TRUE")
+    if skill:
+        conditions.append(f"EXISTS (SELECT 1 FROM {skills_t} f WHERE f.job_id = j.job_id AND f.skill = :skill)")
+        params["skill"] = skill
+    if seen_days:
+        conditions.append("j.scraped_at >= :seen_from")
+        params["seen_from"] = str(date.today() - timedelta(days=seen_days))
 
     with engine.connect() as conn:
         abroad = _places_abroad(conn, jobs_t)
+        if city:
+            _only_in_city(conn, jobs_t, city, "j.location", conditions, params)
     if abroad:
         names = [f"abroad_{i}" for i in range(len(abroad))]
         conditions.append(f"(j.location IS NULL OR j.location NOT IN (:{', :'.join(names)}))")
@@ -1876,6 +1994,19 @@ async def get_jobs(
     # Short TTL so freshly-scraped jobs appear quickly
     cache.set(cache_key, result)
     return result
+
+
+# ── Market tools for Claude ───────────────────────────────────────────────────
+
+mcp_endpoint = McpEndpoint(build_server(MarketTools(MarketData(
+    snapshot=lambda: get_market_snapshot(week=None),
+    skills=_counted_skills,
+    trending=lambda: get_trending_skills(7),
+    salary=_salary_in_city,
+    cities=get_cities,
+    jobs=_find_jobs,
+))))
+app.router.routes.append(Route("/mcp", endpoint=mcp_endpoint, include_in_schema=False))
 
 
 # ── Health endpoint ───────────────────────────────────────────────────────────

@@ -215,7 +215,9 @@ anyio==4.16.0 \
     #   httpx
     #   httpx2
     #   langsmith
+    #   mcp
     #   mlflow-skinny
+    #   sse-starlette
     #   starlette
     #   streamlit
     #   watchfiles
@@ -956,6 +958,7 @@ cryptography==51.0.1 \
     #   google-auth
     #   mlflow
     #   pdfminer-six
+    #   pyjwt
 cycler==0.12.1 \
     --hash=sha256:85cef7cff222d8644161529808465972e51340599459b8ac3ccbac5a854e0d30 \
     --hash=sha256:88bb128f02ba341da8ef447245a9e138fae777f6a23943da4540077d3601eb1c
@@ -1683,6 +1686,7 @@ httpx2==2.18.2 \
     #   google-genai
     #   huggingface-hub
     #   langsmith
+    #   mcp
     #   weasel
 huey==3.5.5 \
     --hash=sha256:27ad6ea17379603f3f6e97e71771f94ffbf74484dd5b73b9472c9f2bab8d884e \
@@ -1746,6 +1750,7 @@ jsonschema==4.26.0 \
     # via
     #   altair
     #   chromadb
+    #   mcp
 jsonschema-specifications==2025.9.1 \
     --hash=sha256:98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe \
     --hash=sha256:b540987f239e745613c7a9176f3edb72b832a4ac465cf02712288397832b5e8d
@@ -2416,6 +2421,16 @@ matplotlib==3.11.2 \
     --hash=sha256:f2ac30cf5eb5dff1b584627ae0b0e1186551a4f69ae3c75073911da497a29170 \
     --hash=sha256:fea03cf56568cc1cba08b470be6a0559e71c3a5b688d54b7179bb35ba23d0821
     # via mlflow
+mcp==2.4.1 \
+    --hash=sha256:172d0b4eca9ec477363d66482792d4f94fffed40d63983403bf4ed9d179f0681 \
+    --hash=sha256:9617ceb4193b1f6600c38749a71a5ec707fbc1201f8ae5bff2d951252eb5030d
+    # via
+    #   -r requirements.txt
+    #   marketforge-ai
+mcp-types==2.4.1 \
+    --hash=sha256:330e190ecf6bf41386cf101fd275545f68479887c2c44d622658d749b367295a \
+    --hash=sha256:7de6ba58ee5448a5609e7b78781c84bea90d6dbf624eaee0f62ff1adc8be8f3a
+    # via mcp
 mdurl==0.1.2 \
     --hash=sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8 \
     --hash=sha256:bb413d29f5eea38f31dd4754dd7377d4465116fb207585f97bf925588687c1ba
@@ -3056,6 +3071,7 @@ opentelemetry-api==1.46.2 \
     # via
     #   chromadb
     #   fastapi
+    #   mcp
     #   mlflow-skinny
     #   mlflow-tracing
     #   opentelemetry-exporter-otlp-proto-grpc
@@ -4124,6 +4140,8 @@ pydantic==2.14.4 \
     #   langgraph
     #   langsmith
     #   marketforge-ai
+    #   mcp
+    #   mcp-types
     #   mlflow-skinny
     #   mlflow-tracing
     #   pydantic-settings
@@ -4288,6 +4306,10 @@ pygments==2.21.1 \
     --hash=sha256:25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6 \
     --hash=sha256:53c6f74de0141a082ac434e208b3f467b4698804b75b40e5e1570f331b04243d
     # via rich
+pyjwt==2.15.1 \
+    --hash=sha256:42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193 \
+    --hash=sha256:4f259e80cdfb6b3fc18a7de51fd1ef9ec79652f25019bae68975ca2468a34df8
+    # via mcp
 pyparsing==3.3.4 \
     --hash=sha256:908d480b884e4c8418067f47abf4c4a90ac920b2b4e9436d6ca18080337b2dac \
     --hash=sha256:dc235457bb2f8ec8dd7c902195634c4287a65c7a8cd616570a530538299fc260
@@ -4368,6 +4390,7 @@ python-multipart==0.0.37 \
     # via
     #   marketforge-backend (pyproject.toml)
     #   marketforge-ai
+    #   mcp
     #   mlflow-skinny
     #   streamlit
 pytz==2026.6 \
@@ -5154,12 +5177,18 @@ srsly==2.5.6 \
     #   spacy
     #   thinc
     #   weasel
+sse-starlette==4.0.2 \
+    --hash=sha256:525f5965119cfe176966e305a54cd21ffe804df812e8d77263626c4e15859cc5 \
+    --hash=sha256:e35ab25d2e5331e7e3bdb86dff5b962561445e599f0e3877bc63721dd5d8b0d3
+    # via mcp
 starlette==1.11.2 \
     --hash=sha256:1b1fea89bb142be4c71d5f5570ad4f113a418c5909c5bb351a69a041a4cd89dc \
     --hash=sha256:90b90d0111f9dee1411d613b4a57efb31e6cd8c3f506efddd5f7b15dd32e1aa1
     # via
     #   fastapi
+    #   mcp
     #   mlflow-skinny
+    #   sse-starlette
     #   streamlit
 streamlit==1.69.0 \
     --hash=sha256:141cc23eab15e9f06b117e3cc77b9686b28675eee2a9e5d995c24c2fe8355296 \
@@ -5441,6 +5470,8 @@ typing-extensions==4.16.0 \
     #   langchain-core
     #   langchain-protocol
     #   langsmith
+    #   mcp
+    #   mcp-types
     #   mlflow-skinny
     #   opentelemetry-api
     #   opentelemetry-exporter-otlp-proto-grpc
@@ -5464,6 +5495,7 @@ typing-inspection==0.4.5 \
     --hash=sha256:bc210535442b39e1bf2805e0c7a17dfd6a4ace760c84c7f7d16245d23a6b1c39
     # via
     #   fastapi
+    #   mcp
     #   pydantic
     #   pydantic-settings
 tzlocal==5.4.5 \
@@ -5551,6 +5583,7 @@ uvicorn==0.58.0 \
     #   marketforge-backend (pyproject.toml)
     #   chromadb
     #   marketforge-ai
+    #   mcp
     #   mlflow-skinny
     #   streamlit
 uvloop==0.24.0 \
