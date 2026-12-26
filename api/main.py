@@ -1232,7 +1232,7 @@ async def get_hiring_velocity() -> dict:
 
     from marketforge.memory.postgres import get_sync_engine
     from sqlalchemy import text
-    from collections import defaultdict
+    from marketforge.agents.market_analysis.skill_trends import role_growth
 
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
@@ -1252,38 +1252,25 @@ async def get_hiring_velocity() -> dict:
     }
 
     with engine.connect() as conn:
-        rows = conn.execute(text(f"""
-            SELECT role_category, job_count, week_start
-            FROM {table}
+        roles = conn.execute(text(f"""
+            SELECT DISTINCT role_category FROM {table}
             WHERE role_category != 'all'
-            ORDER BY week_start DESC
-            LIMIT 30
-        """)).mappings().fetchall()
+              AND week_start = (SELECT MAX(week_start) FROM {table})
+        """)).scalars().all()
+        growth = role_growth(conn, "" if is_sqlite else "market.", date.today())
 
-    role_weeks: dict = defaultdict(list)
-    for r in rows:
-        role_weeks[r["role_category"]].append(
-            {"job_count": r["job_count"] or 0, "week_start": str(r["week_start"])}
-        )
-
-    velocity = []
-    for role, weeks in role_weeks.items():
-        if len(weeks) >= 2:
-            current  = weeks[0]["job_count"]
-            previous = weeks[1]["job_count"]
-            growth_pct = round((current - previous) / max(previous, 1) * 100, 1)
-            direction  = "up" if growth_pct >= 0 else "down"
-        else:
-            growth_pct = 0.0
-            direction  = "neutral"
-        velocity.append({
+    # A role that cannot be compared with the week before is neutral, never a guess.
+    velocity = [
+        {
             "role":          _ROLE_DISPLAY.get(role, role.replace("_", " ").title()),
             "role_category": role,
-            "growth_pct":    growth_pct,
-            "direction":     direction,
-        })
+            "growth_pct":    growth.get(role, 0.0),
+            "direction":     "neutral" if not growth.get(role) else "up" if growth[role] > 0 else "down",
+        }
+        for role in roles
+    ]
 
-    velocity.sort(key=lambda x: -abs(x["growth_pct"]))
+    velocity.sort(key=lambda x: (-abs(x["growth_pct"]), x["role"]))
     result = {"velocity": velocity}
     cache.set(cache_key, result)
     return result
