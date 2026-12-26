@@ -7,7 +7,7 @@
 # dependencies of the core package, run: python scripts/ci/lock.py
 
 # ── Core package (agents, graphs, ML, NLP) ───────────────────────────────────
-marketforge-ai @ git+https://github.com/Viraj97-SL/marketforge-ai.git@9f499fb1bd1c72ed3f56f9c96941283b15773f38
+marketforge-ai @ git+https://github.com/Viraj97-SL/marketforge-ai.git@b737b4bd7eadaa34f5ff1a7381a5046dade0d589
 
 # ── Agent Orchestration ──────────────────────────────────────────────────────
 langgraph>=0.2.0
