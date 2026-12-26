@@ -7,7 +7,7 @@
 # dependencies of the core package, run: python scripts/ci/lock.py
 
 # ── Core package (agents, graphs, ML, NLP) ───────────────────────────────────
-marketforge-ai @ git+https://github.com/Viraj97-SL/marketforge-ai.git@56a81a61bb2f96ec1c76be347978863900661b3d
+marketforge-ai @ git+https://github.com/Viraj97-SL/marketforge-ai.git@3d9bb8292dd9edbc573a829a1b71dd45fd3874e6
 
 # ── Agent Orchestration ──────────────────────────────────────────────────────
 langgraph>=0.2.0
@@ -55,6 +55,7 @@ redis>=5.0.0
 fastapi>=0.111.0
 uvicorn[standard]>=0.29.0
 gunicorn>=22.0.0
+mcp>=2.4,<3             # the market tools for Claude
 
 # ── Scheduler (replaces Airflow) ─────────────────────────────────────────────
 apscheduler>=3.10.0
