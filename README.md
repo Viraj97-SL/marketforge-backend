@@ -134,7 +134,7 @@ All user-facing inputs pass through the LangGraph Department 8 security graph (`
 | `GET` | `/api/v1/market/research` | 100/min | Recent papers on topics that UK adverts name |
 | `POST` | `/api/v1/career/analyse` | 5/min, 20/day | SBERT semantic match + Gemini 3.8 Flash career narrative |
 | `POST` | `/api/v1/career/cv-analyse` | 3/hour | PDF/DOCX upload → ATS score + GDPR-compliant gap plan |
-| `POST` | `/mcp` | 1/min | Market tools for Claude (MCP) |
+| `POST` | `/mcp` | 300/min | Market tools for Claude (MCP) |
 | `GET` | `/metrics` | 10/min, bearer token | Prometheus metrics. 404 without `METRICS_TOKEN` |
 
 ### CV Analyser — what happens on POST `/cv-analyse`
