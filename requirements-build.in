@@ -1,7 +1,7 @@
 # What the image needs to install and build packages, but not to run.
 # After a change:
 #   uv pip compile requirements-build.in --generate-hashes --python-version 3.11.18 --python-platform x86_64-manylinux_2_28 -o requirements-build.txt
-uv==0.11.32        # also UV_VERSION in .github/workflows/ci.yml
+uv==0.14.0        # also UV_VERSION in .github/workflows/ci.yml
 hatchling          # builds marketforge-ai and this package
 editables          # hatchling needs it for an editable install
 setuptools         # builds flashtext, which has no wheel

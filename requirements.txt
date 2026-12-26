@@ -45,7 +45,7 @@ numpy>=1.26.0
 openpyxl>=3.1.0                # ONS ASHE salary benchmark .xlsx parsing
 
 # ── Persistence ──────────────────────────────────────────────────────────────
-sqlalchemy[asyncio]>=2.0.0,<2.1
+sqlalchemy[asyncio]>=2.1.10,<2.2
 asyncpg>=0.29.0
 psycopg2-binary>=2.9.0
 alembic>=1.13.0
@@ -70,7 +70,7 @@ prometheus-client>=0.20.0
 
 # ── Utilities ────────────────────────────────────────────────────────────────
 python-dotenv>=1.0.0
-tenacity>=8.3.0
+tenacity>=9.2.1
 tiktoken>=0.7.0
-python-dateutil>=2.9.0
+python-dateutil>=4.0.0
 pytz>=2024.1
