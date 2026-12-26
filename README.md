@@ -62,7 +62,6 @@ marketforge-backend/
 │   └── run_pipeline.py  # Manual one-shot pipeline trigger
 ├── tests/               # API integration tests
 ├── Dockerfile           # Multi-stage build; pre-installs heavy deps for layer caching
-├── railway.toml         # Railway service config (api + worker services)
 ├── requirements.txt       # What the backend needs, and the core commit pin
 ├── requirements-lock.txt  # Exact versions and hashes the image installs (generated)
 ├── requirements-build.txt # Hashed build tools: uv, hatchling, setuptools (from requirements-build.in)
@@ -190,7 +189,19 @@ Two Railway services are deployed from this single repo:
 | Service | Start command | Notes |
 |---|---|---|
 | `api` | `gunicorn api.main:app -w 2 -k uvicorn.workers.UvicornWorker --bind 0.0.0.0:$PORT` | 2 workers; SBERT model pre-warmed at startup lifespan |
-| `worker` | `python worker.py` | Long-lived process, APScheduler blocks |
+| `worker` (named `friendly-energy`) | `python worker.py --run-now ingest` | Railway starts it on a cron schedule, and it exits when the run is done |
+
+### Service settings (Railway dashboard, Settings → Deploy)
+
+Railway stops reading `railway.toml` on 2027-01-01, so these values are kept in the dashboard. Set them again if the API service is ever recreated:
+
+| Setting of the API service | Value |
+|---|---|
+| Healthcheck path | `/api/v1/health` |
+| Healthcheck timeout | 120 seconds |
+| Restart policy | On failure, at most 5 retries |
+
+The `Dockerfile` in the root is found automatically. The worker's start command and cron schedule are in the dashboard too.
 
 Both services share the same PostgreSQL and Redis addons; Railway injects `DATABASE_URL` and `REDIS_URL` automatically.
 
