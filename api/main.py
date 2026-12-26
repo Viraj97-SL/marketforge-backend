@@ -1529,6 +1529,21 @@ async def get_sponsorship_by_sector() -> dict:
 # Every response is honestly captioned with its source/methodology since these
 # replace figures that used to be presented as real analysis but weren't.
 
+@app.get("/api/v1/market/research", summary="Recent papers on topics that UK adverts name")
+async def get_research() -> dict:
+    from marketforge.memory.postgres import get_sync_engine
+    from marketforge.research.store import page
+
+    if cached := cache.get("research"):
+        return cached
+    with get_sync_engine().connect() as conn:
+        result = page(conn)
+    if result is None:
+        raise ApiError("no_data")
+    cache.set("research", result)
+    return result
+
+
 @app.get("/api/v1/market/external/vacancy-trend", summary="ONS national vacancy trend (tech sector proxy)")
 async def get_external_vacancy_trend() -> dict:
     cache_key = "external_vacancy_trend"

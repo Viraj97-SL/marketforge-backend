@@ -226,6 +226,18 @@ def job_external_stats() -> None:
         raise
 
 
+def job_research() -> None:
+    """Find recent arXiv papers on topics that UK adverts name."""
+    from marketforge.utils.logger import setup_logging
+    from marketforge.memory.postgres import get_sync_engine, init_database
+    from marketforge.memory.redis_cache import DashboardCache
+    from marketforge.research.collect import collect
+    setup_logging()
+    init_database()
+    asyncio.run(collect(get_sync_engine()))
+    DashboardCache().invalidate("research")
+
+
 # ── CLI ────────────────────────────────────────────────────────────────────────
 
 JOBS = {
@@ -234,6 +246,7 @@ JOBS = {
     "retrain":        job_model_retrain,
     "cache":          job_cache_refresh,
     "external_stats": job_external_stats,
+    "research":       job_research,
 }
 
 
