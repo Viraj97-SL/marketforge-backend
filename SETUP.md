@@ -10,7 +10,6 @@ Copy these files/folders from `marketforge-ai` into this repo:
 - `worker.py` — APScheduler pipeline worker; differs from core's on purpose, so never copy it
 - `requirements.txt` — holds the core commit pin; `requirements-lock.txt` is generated from it
 - `Dockerfile`
-- `railway.toml`
 - `pyproject.toml`
 - `.gitignore`
 
