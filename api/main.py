@@ -64,6 +64,7 @@ from marketforge.web.filters import (
     RoleFilter,
     SkillListFilter,
     SourceFilter,
+    StatusFilter,
     WeekFilter,
     WorkModelFilter,
     is_set,
@@ -1883,9 +1884,20 @@ async def get_jobs(
     visa_only:        bool       = Query(default=False, description="Only jobs with visa sponsorship"),
     page:             PageFilter = 1,
     page_size:        int        = Query(default=20, ge=1, le=100, description="Jobs per page"),
+    status:           StatusFilter = "all",
 ) -> dict:
-    return _find_jobs(role_category, work_model, experience_level, source, visa_only, page, page_size)
+    """
+    `open`: seen in the last 60 days and not known to be closed. `closed`: the employer's own
+    job board no longer lists it. An older job that nobody confirmed is `unconfirmed`, and only
+    `all` shows it.
+    """
+    return _find_jobs(
+        role_category, work_model, experience_level, source, visa_only, page, page_size, status=status
+    )
 
+
+# A job that nobody has shown for this long is no longer called open (SPEC-004).
+OPEN_DAYS = 60
 
 # SQL: every amount that the advert states is in pounds and can be a year's pay.
 _YEARLY_POUNDS = (
@@ -1907,11 +1919,12 @@ def _find_jobs(
     city:             str | None = None,
     skill:            str | None = None,
     seen_days:        int | None = None,
+    status:           str        = "all",
 ) -> dict:
     """A page of adverts. City and skill must be names that we count, not typed text."""
     cache_key = f"jobs:{role_category}:{work_model}:{experience_level}:{source}:{visa_only}:{page}:{page_size}"
-    if city or skill or seen_days:
-        cache_key += f":{city}:{skill}:{seen_days}"
+    if city or skill or seen_days or status != "all":
+        cache_key += f":{city}:{skill}:{seen_days}:{status}"
     cached = cache.get(cache_key)
     if cached:
         return cached
@@ -1948,6 +1961,13 @@ def _find_jobs(
     if seen_days:
         conditions.append("j.scraped_at >= :seen_from")
         params["seen_from"] = str(date.today() - timedelta(days=seen_days))
+
+    # Also used for the status of each job in the reply
+    params["open_from"] = str(date.today() - timedelta(days=OPEN_DAYS))
+    if status == "open":
+        conditions.append("j.closed_on IS NULL AND j.scraped_at >= :open_from")
+    elif status == "closed":
+        conditions.append("j.closed_on IS NOT NULL")
 
     with engine.connect() as conn:
         abroad = _places_abroad(conn, jobs_t)
@@ -1991,7 +2011,10 @@ def _find_jobs(
                    j.work_model,
                    j.experience_level, j.role_category, j.source,
                    j.offers_sponsorship, j.posted_date, j.scraped_at, j.url,
-                   j.is_startup, j.company_stage,
+                   j.is_startup, j.company_stage, j.closed_on,
+                   CASE WHEN j.closed_on IS NOT NULL THEN 'closed'
+                        WHEN j.scraped_at >= :open_from THEN 'open'
+                        ELSE 'unconfirmed' END AS status,
                    COALESCE({skills_sub}, '') AS skills
             FROM {jobs_t} j
             {where}
@@ -2003,7 +2026,7 @@ def _find_jobs(
     for r in rows:
         d = dict(r)
         # Serialise dates as strings
-        for f in ("posted_date", "scraped_at"):
+        for f in ("posted_date", "scraped_at", "closed_on"):
             if d.get(f) is not None and not isinstance(d[f], str):
                 d[f] = str(d[f])
         # Split skills CSV into list
@@ -2032,7 +2055,7 @@ mcp_endpoint = McpEndpoint(build_server(MarketTools(MarketData(
     salary=_salary_in_city,
     cities=get_cities,
     jobs=_find_jobs,
-))))
+))), settings.api.mcp_max_active)
 app.router.routes.append(Route("/mcp", endpoint=mcp_endpoint, include_in_schema=False))
 
 

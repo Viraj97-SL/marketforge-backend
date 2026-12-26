@@ -30,7 +30,6 @@ The separation of concerns is deliberate:
 | [`marketforge-ai`](https://github.com/Viraj97-SL/marketforge-ai) | Core package: 9 agents, LangGraph graphs, ML/NLP, CV analyser | Installed as git package |
 | **`marketforge-backend`** ← you are here | FastAPI REST API + APScheduler worker | Railway |
 | [`marketforge-frontend`](https://github.com/Viraj97-SL/marketforge-frontend) | Next.js 16 dashboard | Vercel |
-| [`marketforge-claude`](https://github.com/Viraj97-SL/marketforge-claude) | Claude plugin for the market data | Installed from GitHub |
 
 ---
 
