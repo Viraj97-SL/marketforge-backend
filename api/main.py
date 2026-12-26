@@ -41,6 +41,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from starlette.routing import Route
 from pydantic import BaseModel, Field, StringConstraints
+from marketforge.connectors.adverts import shown_jobs
+from marketforge.nlp.pay import MAX_PAY, MIN_PAY
 
 from marketforge.agents.security.guardrails import clean_prompt_value, validate_input
 from marketforge.config.settings import settings
@@ -321,26 +323,26 @@ def _compute_market_match(
 
         engine    = get_sync_engine()
         is_sqlite = engine.dialect.name == "sqlite"
-        table     = "jobs" if is_sqlite else "market.jobs"
+        table     = shown_jobs(is_sqlite)
         role_cat  = _normalise_role(target_role) if target_role else ""
 
         with engine.connect() as conn:
             if role_cat and role_cat != "other":
                 # Role-specific sample — try up to 300 to get enough rows
                 rows = conn.execute(text(f"""
-                    SELECT title, role_category FROM {table}
+                    SELECT title, role_category FROM {table} j
                     WHERE role_category = :role
                     ORDER BY scraped_at DESC LIMIT 300
                 """), {"role": role_cat}).fetchall()
                 # Fall back to all roles if insufficient data for this role
                 if len(rows) < 20:
                     rows = conn.execute(text(f"""
-                        SELECT title, role_category FROM {table}
+                        SELECT title, role_category FROM {table} j
                         ORDER BY scraped_at DESC LIMIT 200
                     """)).fetchall()
             else:
                 rows = conn.execute(text(f"""
-                    SELECT title, role_category FROM {table}
+                    SELECT title, role_category FROM {table} j
                     ORDER BY scraped_at DESC LIMIT 200
                 """)).fetchall()
 
@@ -382,7 +384,7 @@ def _compute_skill_gaps(user_skills: list[str], target_role: str) -> list[dict[s
 
         engine    = get_sync_engine()
         is_sqlite = engine.dialect.name == "sqlite"
-        jobs_t    = "jobs"       if is_sqlite else "market.jobs"
+        jobs_t    = shown_jobs(is_sqlite)
         skills_t  = found_skills(is_sqlite)
         snap_t    = "weekly_snapshots" if is_sqlite else "market.weekly_snapshots"
         role_cat  = _normalise_role(target_role)
@@ -736,7 +738,7 @@ def _rolling_top_skills(engine, is_sqlite: bool, role_category: str, days: int |
     """
     from sqlalchemy import text
 
-    jobs_t   = "jobs"       if is_sqlite else "market.jobs"
+    jobs_t   = shown_jobs(is_sqlite)
     skills_t = found_skills(is_sqlite)
     where, params = _rolling_filter(is_sqlite, role_category, days)
 
@@ -779,7 +781,7 @@ def _rolling_sample(role_category: str, days: int | None) -> int:
         return conn.execute(text(f"""
             SELECT COUNT(DISTINCT js.job_id)
             FROM {found_skills(is_sqlite)} js
-            JOIN {"jobs" if is_sqlite else "market.jobs"} j ON j.job_id = js.job_id
+            JOIN {shown_jobs(is_sqlite)} j ON j.job_id = js.job_id
             {where}
         """), params).scalar() or 0
 
@@ -817,7 +819,7 @@ async def get_top_roles(
     from datetime import timedelta
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
-    jobs_t    = "jobs" if is_sqlite else "market.jobs"
+    jobs_t    = shown_jobs(is_sqlite)
 
     conditions = ["role_category IS NOT NULL", "role_category != 'other'"]
     params: dict = {}
@@ -833,7 +835,7 @@ async def get_top_roles(
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT role_category, COUNT(*) AS cnt
-            FROM {jobs_t}
+            FROM {jobs_t} j
             WHERE {where}
             GROUP BY role_category ORDER BY cnt DESC
         """), params).fetchall()
@@ -946,6 +948,7 @@ async def get_skill_matrix() -> dict:
                     SELECT js1.skill AS skill_a, js2.skill AS skill_b, COUNT(DISTINCT js1.job_id) AS co
                     FROM {skills_t} js1
                     JOIN {skills_t} js2 ON js1.job_id = js2.job_id AND js1.skill != js2.skill
+                    JOIN {shown_jobs(is_sqlite)} j ON j.job_id = js1.job_id
                     WHERE js1.skill IN :skills AND js2.skill IN :skills
                     GROUP BY js1.skill, js2.skill
                 """).bindparams(bindparam("skills", expanding=True)),
@@ -1063,7 +1066,7 @@ def _cleaned_salary_midpoints(
     from sqlalchemy import text
     from marketforge.utils.stats import clean_salary_midpoints
 
-    table = "jobs" if is_sqlite else "market.jobs"
+    table = shown_jobs(is_sqlite)
     # salary_currency = 'GBP' matches SalaryIntelligenceAgent's filter — this
     # endpoint used to have no currency check at all, letting non-GBP rows
     # (and the two-layer bound/IQR defense's absence) pollute every filtered
@@ -1109,7 +1112,7 @@ def _cleaned_salary_midpoints(
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT (salary_min + COALESCE(salary_max, salary_min)) / 2.0 AS mid_sal
-            FROM {table}
+            FROM {table} j
             WHERE {where}
         """), params).fetchall()
     raw_midpoints = [r[0] for r in rows if r[0] is not None]
@@ -1290,7 +1293,7 @@ def _places_abroad(conn: Any, jobs_table: str) -> list[str]:
     from marketforge.connectors.places import is_outside_uk
     from sqlalchemy import text
 
-    rows = conn.execute(text(f"SELECT DISTINCT location FROM {jobs_table} WHERE location IS NOT NULL"))
+    rows = conn.execute(text(f"SELECT DISTINCT location FROM {jobs_table} j WHERE location IS NOT NULL"))
     return [location for (location,) in rows if is_outside_uk(location)]
 
 
@@ -1309,7 +1312,7 @@ def _places_in(conn: Any, jobs_table: str, city: str) -> list[str]:
     from marketforge.connectors.places import city_of
     from sqlalchemy import text
 
-    rows = conn.execute(text(f"SELECT DISTINCT location FROM {jobs_table} WHERE location IS NOT NULL"))
+    rows = conn.execute(text(f"SELECT DISTINCT location FROM {jobs_table} j WHERE location IS NOT NULL"))
     return [location for (location,) in rows if city_of(location) == city]
 
 
@@ -1380,7 +1383,7 @@ async def get_cities() -> dict:
 
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
-    table     = "jobs" if is_sqlite else "market.jobs"
+    table     = shown_jobs(is_sqlite)
 
     today      = date.today()
     week_start = today - timedelta(days=today.weekday())
@@ -1388,7 +1391,7 @@ async def get_cities() -> dict:
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT location, COUNT(*) AS cnt
-            FROM {table}
+            FROM {table} j
             WHERE location IS NOT NULL
               AND scraped_at >= :ws
             GROUP BY location
@@ -1425,15 +1428,15 @@ async def get_company_mix() -> dict:
 
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
-    table     = "jobs" if is_sqlite else "market.jobs"
+    table     = shown_jobs(is_sqlite)
 
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT company_stage, is_startup, COUNT(*) AS cnt
-            FROM {table}
+            FROM {table} j
             GROUP BY company_stage, is_startup
         """)).fetchall()
-        total = conn.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar() or 1
+        total = conn.execute(text(f"SELECT COUNT(*) FROM {table} j")).scalar() or 1
 
     buckets: dict[str, int] = {
         "Scale-up (50–500)":   0,
@@ -1475,7 +1478,7 @@ async def get_sponsorship_by_sector() -> dict:
 
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
-    table     = "jobs" if is_sqlite else "market.jobs"
+    table     = shown_jobs(is_sqlite)
 
     _SECTOR_MAP = {
         "ai_safety":      "AI Safety",
@@ -1496,7 +1499,7 @@ async def get_sponsorship_by_sector() -> dict:
                 role_category,
                 COUNT(*) AS total,
                 SUM(CASE WHEN offers_sponsorship THEN 1 ELSE 0 END) AS sponsored
-            FROM {table}
+            FROM {table} j
             WHERE role_category IS NOT NULL
             GROUP BY role_category
             HAVING COUNT(*) >= 5
@@ -1716,7 +1719,7 @@ async def get_entry_level_skill_shift() -> dict:
 
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
-    jobs_t    = "jobs"       if is_sqlite else "market.jobs"
+    jobs_t    = shown_jobs(is_sqlite)
     skills_t  = found_skills(is_sqlite)
 
     since = str(date.today() - timedelta(days=90))
@@ -1771,7 +1774,7 @@ async def get_entry_level_universal_skills() -> dict:
 
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
-    jobs_t    = "jobs"       if is_sqlite else "market.jobs"
+    jobs_t    = shown_jobs(is_sqlite)
     skills_t  = found_skills(is_sqlite)
     since = str(date.today() - timedelta(days=90))
 
@@ -1826,17 +1829,17 @@ async def get_entry_level_company_mix() -> dict:
 
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
-    table     = "jobs" if is_sqlite else "market.jobs"
+    table     = shown_jobs(is_sqlite)
 
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
             SELECT company_stage, is_startup, COUNT(*) AS cnt
-            FROM {table}
+            FROM {table} j
             WHERE experience_level = 'junior'
             GROUP BY company_stage, is_startup
         """)).fetchall()
         total = conn.execute(text(f"""
-            SELECT COUNT(*) FROM {table} WHERE experience_level = 'junior'
+            SELECT COUNT(*) FROM {table} j WHERE experience_level = 'junior'
         """)).scalar() or 0
 
     buckets: dict[str, int] = {
@@ -1884,6 +1887,14 @@ async def get_jobs(
     return _find_jobs(role_category, work_model, experience_level, source, visa_only, page, page_size)
 
 
+# SQL: every amount that the advert states is in pounds and can be a year's pay.
+_YEARLY_POUNDS = (
+    "COALESCE(j.salary_currency, 'GBP') = 'GBP'"
+    f" AND COALESCE(j.salary_min, j.salary_max) BETWEEN {MIN_PAY} AND {MAX_PAY}"
+    f" AND COALESCE(j.salary_max, j.salary_min) BETWEEN {MIN_PAY} AND {MAX_PAY}"
+)
+
+
 def _find_jobs(
     role_category:    str | None = None,
     work_model:       str | None = None,
@@ -1911,7 +1922,7 @@ def _find_jobs(
 
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
-    jobs_t    = "jobs"       if is_sqlite else "market.jobs"
+    jobs_t    = shown_jobs(is_sqlite)
     skills_t  = found_skills(is_sqlite)
 
     # Build WHERE clauses
@@ -1974,8 +1985,9 @@ def _find_jobs(
             SELECT j.job_id, j.title, j.company, j.location,
                    -- The response has no currency field and the site shows pounds,
                    -- so a salary in another currency is left out, not relabelled.
-                   CASE WHEN COALESCE(j.salary_currency, 'GBP') = 'GBP' THEN j.salary_min END AS salary_min,
-                   CASE WHEN COALESCE(j.salary_currency, 'GBP') = 'GBP' THEN j.salary_max END AS salary_max,
+                   -- So is an amount that cannot be a year's pay, such as a day rate.
+                   CASE WHEN {_YEARLY_POUNDS} THEN j.salary_min END AS salary_min,
+                   CASE WHEN {_YEARLY_POUNDS} THEN j.salary_max END AS salary_max,
                    j.work_model,
                    j.experience_level, j.role_category, j.source,
                    j.offers_sponsorship, j.posted_date, j.scraped_at, j.url,
@@ -2043,7 +2055,7 @@ def _read_health() -> HealthResponse:
     engine    = get_sync_engine()
     is_sqlite = engine.dialect.name == "sqlite"
     runs_t    = "pipeline_runs" if is_sqlite else "market.pipeline_runs"
-    jobs_t    = "jobs"          if is_sqlite else "market.jobs"
+    jobs_t    = shown_jobs(is_sqlite)
 
     try:
         with engine.connect() as conn:
@@ -2051,7 +2063,7 @@ def _read_health() -> HealthResponse:
                 f"SELECT MAX(completed_at) FROM {runs_t} WHERE status = 'success'"
                 " AND dag_name IN ('worker_ingest', 'dag_ingest_primary')"
             )).scalar()
-            total_jobs= conn.execute(text(f"SELECT COUNT(*) FROM {jobs_t}")).scalar() or 0
+            total_jobs= conn.execute(text(f"SELECT COUNT(*) FROM {jobs_t} j")).scalar() or 0
     except Exception:
         return HealthResponse(status="degraded", last_ingestion=None, data_freshness_h=None, jobs_total=0, version="0.1.0")
 
